@@ -1,0 +1,1715 @@
+#!/usr/bin/env python3
+"""tasks: a small client for TASKS.md files (tasks-md format, see
+references/spec.md). Standard library only.
+
+  tasks [check] [FILE] [--only IDS] [--where NAME] [--json] [-v]   run verify checks, report mismatches
+  tasks list [--all|--ready]                                       one line per task (--all: include done, dropped;
+                                                                   --ready: only open ones nothing blocks)
+  tasks ui                                                         full-screen board, for people
+  tasks show ID... [--raw]                                         a task in full (rendered with glow if found)
+  tasks close ID [--yes] [--force --why TEXT] [--by WHO]           checks first; manual ones need a yes
+  tasks drop ID --why TEXT                                         strike, date, move to Done
+  tasks reopen ID [--why TEXT] [--waiting]                         back to Active (or Waiting On)
+  tasks start ID [--by WHO] [--force]                              mark in-progress (claim it)
+  tasks add TITLE [--verify "where: cmd"]... [--area A] [--context C]
+                  [--blocked-by "IDS[ - reason]"]... [--notes N] [--waiting|--someday] [--by WHO]
+  tasks edit ID                                                    its lines in $EDITOR, linted before saving
+  tasks lint | tasks next-id
+
+IDs: 9, 009 or T-009. FILE: -f/--file, default the nearest TASKS.md up to the
+git root. Edits touch only the task's own lines, re-lint the result before
+saving (nothing is written if it would add lint problems), and never commit;
+close/drop print the commit trailer to use.
+
+check exit codes: 0 consistent, 1 status mismatches, 2 errors (parse, unsafe
+check, unreachable runner), 3 usage. Other commands: 0 ok, 1 refused,
+2 error, 3 usage.
+
+Checks are read-only by convention; a guard refuses the obvious write and
+privileged commands. It catches mistakes, it is not a sandbox.
+"""
+
+import argparse
+import datetime
+import json
+import locale
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+
+TASK_SECTIONS = {"active", "waiting on", "someday", "done"}
+SECTION_TITLES = {"active": "Active", "waiting on": "Waiting On", "someday": "Someday", "done": "Done"}
+KNOWN_FIELDS = {"verify", "blocked-by", "area", "notes", "due", "since", "for", "closes-with",
+                "added", "confirmed", "forced", "dropped", "reopened", "started"}
+HISTORY_KEYS = ("started", "reopened")   # the latest of these decides in-progress
+HISTORY = {"added", "started", "confirmed", "forced", "dropped", "reopened"}   # written by the client only
+BUILTIN_RUNNERS = {"repo": "bash -s", "local": "bash -s"}
+MANUAL = "manual"
+
+TASK_RE = re.compile(r"^- \[([ xX])\] (.*)$")
+SECTION_RE = re.compile(r"^## +(.+?)\s*$")
+FIELD_RE = re.compile(r"^\s{2,}- ([a-z][a-z-]*):\s?(.*)$")
+CONT_RE = re.compile(r"^\s{4,}(\S.*)$")
+RUNNER_RE = re.compile(r"^- ([a-z][\w-]*):\s+(.+)$")
+WHERE_RE = re.compile(r"^([a-z][\w-]*):\s+(.+)$")
+ID_RE = re.compile(r"\bT-(\d+)\b")
+DATE_RE = re.compile(r"\((?:done |dropped )?(\d{4}-\d{2}-\d{2})\)")
+REASON_RE = re.compile(r"\s+[-\u2013\u2014]\s+")   # 'T-004 - why': hyphen, or a dash an editor made of it
+BOLD_RE = re.compile(r"(~~)?\*\*(.+?)\*\*(~~)?")
+
+
+class Task:
+    def __init__(self, line_no, checked, raw, section):
+        self.line_no = line_no      # 1-based line of "- [ ] ..."
+        self.end_line = line_no     # last line of its block
+        self.checked = checked
+        self.raw = raw
+        self.section = section
+        self.fields = []            # [key, value]
+        bold = re.search(r"\*\*(.+?)\*\*", raw)
+        self.title = (bold.group(1) if bold else raw).replace("~~", "").strip()
+        m = ID_RE.search(self.title)
+        self.id = "T-%s" % m.group(1) if m else None
+        if self.id:
+            self.title = self.title.replace(self.id, "", 1).strip(" -:")
+        d = DATE_RE.search(raw)
+        self.date = d.group(1) if d else None
+        self.dropped = "(dropped" in raw
+
+    @property
+    def status(self):
+        if self.dropped:
+            return "dropped"
+        if self.checked:
+            return "done"
+        if self.started_by():
+            return "in-progress"
+        if self.section == "waiting on":
+            return "waiting"
+        if self.section == "someday":
+            return "someday"
+        return "open"
+
+    def values(self, key):
+        return [v for k, v in self.fields if k == key]
+
+    def added_on(self):
+        """The date of its added: line, or '' (tasks written by hand may have none)."""
+        m = re.match(r"\d{4}-\d{2}-\d{2}\b", (self.values("added") or [""])[0].strip())
+        return m.group(0) if m else ""
+
+    def started_by(self):
+        """'<date> by <who>' of the current claim, or None (a later reopened: ends it)."""
+        last = [(k, v) for k, v in self.fields if k in HISTORY_KEYS]
+        return last[-1][1] if last and last[-1][0] == "started" else None
+
+    def blockers(self):
+        """Ids in blocked-by:, in file order. Only those before ' - ' count: the rest is the reason."""
+        out = []
+        for v in self.values("blocked-by"):
+            for ref in re.findall(r"T-\d+", REASON_RE.split(v, maxsplit=1)[0]):
+                if ref not in out:
+                    out.append(ref)
+        return out
+
+    def checks(self):
+        out = []
+        for v in self.values("verify"):
+            m = WHERE_RE.match(v.strip())
+            out.append((m.group(1), m.group(2).strip()) if m else (None, v.strip()))
+        return out
+
+
+def open_blockers(task, tasks):
+    """The tasks blocking this one that aren't done (a dropped one still blocks;
+    unknown ids are lint's business)."""
+    by_id = {t.id: t for t in tasks if t.id}
+    return [by_id[ref] for ref in task.blockers() if ref in by_id and by_id[ref].status != "done"]
+
+
+def parse(text):
+    tasks, runners, problems = [], {}, []
+    section = None
+    current = None
+    for no, line in enumerate(text.splitlines(), 1):
+        sm = SECTION_RE.match(line)
+        if sm:
+            section = sm.group(1).strip().lower()
+            current = None
+            continue
+        if section == "runners":
+            rm = RUNNER_RE.match(line)
+            if rm:
+                runners[rm.group(1)] = rm.group(2).strip()
+            continue
+        if section not in TASK_SECTIONS:
+            continue
+        tm = TASK_RE.match(line)
+        if tm:
+            current = Task(no, tm.group(1) in "xX", tm.group(2), section)
+            tasks.append(current)
+            continue
+        if current is None or line.strip() == "":
+            continue
+        if not line[:1].isspace():   # a non-indented line ends the block
+            current = None
+            continue
+        fm = FIELD_RE.match(line)
+        if fm:
+            key = fm.group(1)
+            if key not in KNOWN_FIELDS:
+                problems.append((no, current.id, "unknown field '%s'" % key))
+            current.fields.append([key, fm.group(2)])
+            current.end_line = no
+            continue
+        cm = CONT_RE.match(line)
+        if cm and current.fields:
+            current.fields[-1][1] += " " + cm.group(1)
+            current.end_line = no
+            continue
+        if line.startswith("  - "):  # free sub-bullet (upstream style): a note
+            current.fields.append(["notes", line.strip()[2:]])
+            current.end_line = no
+    return tasks, runners, problems
+
+
+# ---- guard -------------------------------------------------------------------
+
+UNSAFE_WORDS = re.compile(
+    r"(^|[\s;|&(`$])(sudo|doas|su|rm|rmdir|mv|cp|dd|tee|chmod|chown|chgrp|ln|touch|mkdir|"
+    r"truncate|shred|kill|killall|pkill|reboot|shutdown|halt|poweroff|install|apt|apt-get|"
+    r"dnf|yum|brew|pip|npm|crontab|passwd|useradd|usermod|iptables|nft|ufw|wg-quick)(\s|$|;)")
+UNSAFE_PATTERNS = [
+    (re.compile(r"\bsystemctl\b[^;|&]*\b(start|stop|restart|reload|enable|disable|mask|unmask|kill|"
+                r"daemon-reload|edit|set-property|isolate|reset-failed)\b"), "mutating systemctl"),
+    (re.compile(r"\bgit\b[^;|&]*\b(push|commit|reset|checkout|merge|rebase|clean|stash|tag|add|rm|mv|"
+                r"restore|switch|pull|fetch|apply|am|cherry-pick|revert|gc|prune|config)\b"), "mutating git"),
+    (re.compile(r"\bsed\b[^;|&]*\s-i"), "sed -i"),
+    (re.compile(r"\bperl\b[^;|&]*\s-[a-z]*i"), "perl -i"),
+    (re.compile(r"\b(curl|wget)\b[^;|&]*\s(-X\s*(POST|PUT|DELETE|PATCH)|--request|-d\b|--data|-F\b|--form|"
+                r"-T\b|--upload-file|--post)"), "curl/wget sending data"),
+    (re.compile(r"\bwget\b(?![^;|&]*\s-O\s*-)"), "wget writing a file (use -O -)"),
+]
+REDIRECT_RE = re.compile(r"(\d?|&)>>?\s*([^\s;|&]+)")
+CURL_OUT_RE = re.compile(r"\bcurl\b[^;|&]*\s(-o|--output|-O)\s*([^\s;|&]*)")
+
+
+def unsafe_reason(cmd):
+    m = UNSAFE_WORDS.search(cmd)
+    if m:
+        return "'%s'" % m.group(2)
+    for rx, why in UNSAFE_PATTERNS:
+        if rx.search(cmd):
+            return why
+    for m in REDIRECT_RE.finditer(cmd):
+        target = m.group(2)
+        if not (target == "/dev/null" or target.startswith("&")):
+            return "redirect to %s" % target
+    for m in CURL_OUT_RE.finditer(cmd):
+        if m.group(1) == "-O" or m.group(2) != "/dev/null":
+            return "curl writing a file"
+    return None
+
+
+# ---- running checks ----------------------------------------------------------
+
+PRELUDE = r'''
+set +e
+__tc() {
+  if command -v timeout >/dev/null 2>&1; then
+    __out=$(timeout "$TC_TIMEOUT" bash -c "$2" </dev/null 2>&1)
+  else
+    __out=$(bash -c "$2" </dev/null 2>&1)
+  fi
+  __rc=$?
+  printf '\n__TC__ %s %d\n' "$1" "$__rc"
+  if [ -n "$TC_VERBOSE" ]; then printf '%s\n' "$__out" | tail -n 5 | sed "s/^/__TO__ $1 /"; fi
+}
+'''
+
+
+def run_batch(runner_cmd, checks, cwd, timeout, verbose):
+    """checks: list of (key, command). Returns ({key: [rc, output_lines]}, error_or_None)."""
+    lines = [PRELUDE, "TC_TIMEOUT=%d" % timeout, "TC_VERBOSE=%s" % ("1" if verbose else "")]
+    for key, cmd in checks:
+        lines.append("__tc %s %s" % (key, shlex.quote(cmd)))
+    script = "\n".join(lines) + "\n"
+    try:
+        proc = subprocess.run(shlex.split(runner_cmd), input=script, cwd=cwd, text=True,
+                              capture_output=True, timeout=timeout * len(checks) + 60)
+    except subprocess.TimeoutExpired:
+        return {}, "runner timed out"
+    except OSError as e:
+        return {}, "runner failed to start: %s" % e
+    results = {}
+    for line in proc.stdout.splitlines():
+        if line.startswith("__TC__ "):
+            _, key, rc = line.split(" ", 2)
+            results[key] = [int(rc), []]
+        elif line.startswith("__TO__ "):
+            parts = line.split(" ", 2)
+            if parts[1] in results:
+                results[parts[1]][1].append(parts[2] if len(parts) > 2 else "")
+    err = None
+    if len(results) < len(checks):
+        tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+        err = "runner exited %d with %d/%d results: %s" % (
+            proc.returncode, len(results), len(checks), " | ".join(tail))
+    return results, err
+
+
+def verdict_for(status, state):
+    if state == "error":
+        return "ERROR"
+    if state == "pass" and status in ("open", "in-progress", "waiting", "someday"):
+        return "OPEN-BUT-PASSING"
+    if state == "fail" and status == "done":
+        return "DONE-BUT-FAILING"
+    return "ok"
+
+
+def evaluate(tasks, runners, cwd, where=None, timeout=30, verbose=False):
+    """Run these tasks' automated checks. Returns (report, runner_errors)."""
+    allr = dict(BUILTIN_RUNNERS, **runners)
+    by_runner = {}
+    for t in tasks:
+        if t.status == "dropped":
+            continue
+        for i, (w, cmd) in enumerate(t.checks()):
+            if w == MANUAL or (where and w != where):
+                continue
+            by_runner.setdefault(w, []).append(("%s.%d" % (t.id, i), cmd))
+    results, errors = {}, {}
+    for w, checks in by_runner.items():
+        res, err = run_batch(allr[w], checks, cwd, timeout, verbose)
+        results.update(res)
+        if err:
+            errors[w] = err
+    report = []
+    for t in tasks:
+        checks = t.checks()
+        auto = [(i, w) for i, (w, _) in enumerate(checks) if w != MANUAL and (not where or w == where)]
+        keys = ["%s.%d" % (t.id, i) for i, _ in auto]
+        if t.status == "dropped":
+            state = "skipped"
+        elif not checks:
+            state = "no-verify"
+        elif not auto:
+            state = "filtered" if where and any(w != MANUAL for w, _ in checks) else "manual"
+        elif any(k not in results for k in keys):
+            state = "error"
+        else:
+            state = "pass" if all(results[k][0] == 0 for k in keys) else "fail"
+        details = []
+        for (i, w), k in zip(auto, keys):
+            if k in results:
+                rc, out = results[k]
+                details.append({"where": w, "command": checks[i][1], "rc": rc, "output": out})
+        report.append({"id": t.id, "title": t.title, "status": t.status, "checks": state,
+                       "manual": any(w == MANUAL for w, _ in checks), "verdict": verdict_for(t.status, state),
+                       "line": t.line_no, "details": details})
+    return report, errors
+
+
+# ---- lint ----------------------------------------------------------------------
+
+def lint(tasks, runners, problems):
+    issues = list(problems)
+    seen = {}
+    ids = {t.id for t in tasks if t.id}
+    allr = dict(BUILTIN_RUNNERS, **runners)
+    for t in tasks:
+        if not t.id:
+            issues.append((t.line_no, None, "task without T-NNN id: %s" % t.title[:50]))
+        elif t.id in seen:
+            issues.append((t.line_no, t.id, "duplicate id (also line %d)" % seen[t.id]))
+        else:
+            seen[t.id] = t.line_no
+        if t.checked and t.section != "done":
+            issues.append((t.line_no, t.id, "checked but not in ## Done"))
+        if t.section == "done" and not t.checked and not t.dropped:
+            issues.append((t.line_no, t.id, "in ## Done but not checked"))
+        if t.status in ("done", "dropped") and not t.date:
+            issues.append((t.line_no, t.id, "done/dropped without (YYYY-MM-DD)"))
+        for ref in t.blockers():
+            if ref not in ids:
+                issues.append((t.line_no, t.id, "blocked-by unknown %s" % ref))
+        for w, cmd in t.checks():
+            if w is None:
+                issues.append((t.line_no, t.id, "verify without '<where>: ' prefix"))
+            elif w != MANUAL and w not in allr:
+                issues.append((t.line_no, t.id, "no runner for '%s' (add it under ## Runners)" % w))
+            elif w != MANUAL:
+                why = unsafe_reason(cmd)
+                if why:
+                    issues.append((t.line_no, t.id, "unsafe verify (%s): %s" % (why, cmd)))
+    return issues
+
+
+def print_issues(path, issues):
+    for no, tid, msg in issues:
+        print("%s:%d: %s%s" % (os.path.basename(path), no, (tid + ": ") if tid else "", msg))
+
+
+# ---- editing -------------------------------------------------------------------
+
+def normalize_id(s):
+    m = re.fullmatch(r"(?:[Tt]-)?0*(\d+)", s.strip())
+    if not m:
+        raise ValueError("not a task id: %r (use 9, 009 or T-009)" % s)
+    return int(m.group(1))
+
+
+def find_task(tasks, ident):
+    n = normalize_id(ident)
+    hits = [t for t in tasks if t.id and int(t.id[2:]) == n]
+    if not hits:
+        raise LookupError("no task T-%03d" % n)
+    if len(hits) > 1:
+        raise LookupError("T-%03d appears %d times (run tasks lint)" % (n, len(hits)))
+    return hits[0]
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def who(arg):
+    return arg or os.environ.get("TASKS_BY") or ("user" if sys.stdin.isatty() else "agent")
+
+
+def split_head(raw):
+    """'~~**T-1 Title**~~ (2026-11-21) - context' -> ('T-1 Title', 'context')."""
+    m = BOLD_RE.search(raw)
+    if not m:
+        return raw.strip(), ""
+    rest = DATE_RE.sub("", raw[m.end():], count=1).strip()
+    if rest.startswith("-"):
+        rest = rest[1:]
+    return m.group(2).strip(), rest.strip()
+
+
+def head_line(checked, label, context, struck=False, date=None, dropped=False):
+    title = "**%s**" % label
+    if struck:
+        title = "~~%s~~" % title
+    s = "- [%s] %s" % ("x" if checked else " ", title)
+    if date:
+        s += " (%s%s)" % ("dropped " if dropped else "", date)
+    if context:
+        s += " - " + context
+    return s
+
+
+def field_line(key, value):
+    return "  - %s: %s" % (key, value)
+
+
+def section_bounds(lines, name):
+    """(index of '## Name', index just after its last non-blank line), or None."""
+    start = None
+    for i, line in enumerate(lines):
+        m = SECTION_RE.match(line)
+        if not m:
+            continue
+        if start is not None:
+            return start, _trim_end(lines, start, i)
+        if m.group(1).strip().lower() == name:
+            start = i
+    return None if start is None else (start, _trim_end(lines, start, len(lines)))
+
+
+def _trim_end(lines, start, end):
+    while end > start + 1 and lines[end - 1].strip() == "":
+        end -= 1
+    return end
+
+
+def ensure_section(lines, name):
+    if section_bounds(lines, name) is not None:
+        return
+    order = ["active", "waiting on", "someday", "done"]
+    for nxt in order[order.index(name) + 1:] + ["runners"]:
+        b = section_bounds(lines, nxt)
+        if b:
+            lines[b[0]:b[0]] = ["## " + SECTION_TITLES[name], ""]
+            return
+    lines.extend(["", "## " + SECTION_TITLES[name]])
+
+
+def take_block(lines, task):
+    s, e = task.line_no - 1, task.end_line
+    block = lines[s:e]
+    del lines[s:e]
+    return block
+
+
+def put_block(lines, name, block, top=False):
+    ensure_section(lines, name)
+    start, end = section_bounds(lines, name)
+    if top:
+        lines[start + 1:start + 1] = [""] + block + [""]
+    else:
+        lines[end:end] = [""] + block
+
+
+def tidy(lines):
+    out = []
+    for line in lines:
+        if line.strip() == "" and out and out[-1].strip() == "":
+            continue                                  # no double blank lines
+        if SECTION_RE.match(line) and out and out[-1].strip() != "":
+            out.append("")                            # blank line before a heading
+        out.append(line)
+    while out and out[-1].strip() == "":
+        out.pop()
+    return out
+
+
+def save(path, old_text, lines):
+    new_text = "\n".join(tidy(lines)) + "\n"
+    old_count = len(lint(*parse(old_text)))
+    new_issues = lint(*parse(new_text))
+    if len(new_issues) > old_count:
+        for no, tid, msg in new_issues:
+            print("  would give: %s:%d: %s%s" % (os.path.basename(path), no, (tid + ": ") if tid else "", msg),
+                  file=sys.stderr)
+        raise RuntimeError("edit would make the file fail lint; nothing written")
+    with open(path, encoding="utf-8") as f:       # close can run checks for a while before it gets here
+        if f.read() != old_text:
+            raise RuntimeError("%s changed meanwhile; nothing written, try again" % os.path.basename(path))
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".TASKS.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.replace(tmp, path)
+
+
+def confirm(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+# ---- commands ------------------------------------------------------------------
+
+def find_tasks_file(start):
+    d = os.path.abspath(start)
+    while True:
+        p = os.path.join(d, "TASKS.md")
+        if os.path.isfile(p):
+            return p
+        if os.path.isdir(os.path.join(d, ".git")) or os.path.dirname(d) == d:
+            return None
+        d = os.path.dirname(d)
+
+
+def load(args):
+    path = args.file or find_tasks_file(os.getcwd())
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError("no TASKS.md found (use -f FILE)")
+    with open(path, encoding="utf-8") as f:
+        return path, f.read()
+
+
+CHECK_HELP = """\
+columns of `tasks check`:
+  VERDICT  do STATUS and CHECK agree?
+             ok                they agree, or there is nothing to compare
+                               (doesn't mean the task is finished)
+             OPEN-BUT-PASSING  still open, but its check passes: probably done
+             DONE-BUT-FAILING  done, but its check fails: broke again, or
+                               closed too early
+             ERROR             the check could not run
+  ID       the task's id
+  STATUS   what TASKS.md says: open, in-progress, waiting, someday, done,
+           dropped
+  CHECK    what running the task's verify: lines found
+             pass, fail        all of them passed / at least one failed
+             manual            a person has to check
+             no-verify         the task has no verify: line
+             skipped           dropped task, nothing run
+             filtered          left out by --where
+             error             could not run (e.g. host unreachable)
+  TITLE    the task's title
+
+"ok ... open ... fail" is normal: the task is open, and its check confirms it
+isn't done yet. Look at the rows whose VERDICT isn't ok.
+"""
+
+LIST_HELP = """\
+columns (nothing is run; `tasks check` runs the checks):
+  ID       the task's id
+  STATUS   what TASKS.md says: open, in-progress, waiting, someday, done,
+           dropped
+  ADDED    when it was added (`tasks show ID` says by whom)
+  ENDED    when it was done or dropped
+  WHERE    where its verify: lines run (repo, local, a runner such as host),
+           manual = a person checks, - = no verify: line
+  TITLE    the task's title, then [started when, by whom] and
+           [blocked by ...]: the blocked-by: tasks that aren't done yet
+           (`tasks show ID` has the reasons)
+
+--ready shows what can be started now: STATUS open, nothing blocking it.
+"""
+
+
+def cmd_check(args):
+    path, text = load(args)
+    tasks, runners, problems = parse(text)
+    issues = lint(tasks, runners, problems)
+    if issues:
+        print_issues(path, issues)
+        print("tasks: fix the lint issues above first (tasks lint)", file=sys.stderr)
+        return 2
+    if args.only:
+        wanted = {normalize_id(x) for x in args.only.split(",") if x.strip()}
+        tasks = [t for t in tasks if t.id and int(t.id[2:]) in wanted]
+    report, errors = evaluate(tasks, runners, os.path.dirname(os.path.abspath(path)),
+                              args.where, args.timeout, args.verbose)
+    worst = max([2 if r["verdict"] == "ERROR" else 1 if r["verdict"] != "ok" else 0 for r in report] or [0])
+    if args.json:
+        print(json.dumps({"file": path, "tasks": report, "runner_errors": errors}, indent=2))
+    else:
+        row = "%-17s %-6s %-11s %-9s %s"
+        if report:
+            print(row % ("VERDICT", "ID", "STATUS", "CHECK", "TITLE"))
+        for r in report:
+            print(row % (r["verdict"], r["id"], r["status"], r["checks"], r["title"]))
+            if args.verbose or r["verdict"] != "ok":
+                for d in r["details"]:
+                    print("    %-5s %s: %s" % ("pass" if d["rc"] == 0 else "rc=%d" % d["rc"], d["where"], d["command"]))
+                    for o in d["output"] if args.verbose else []:
+                        print("          | " + o)
+        for w, e in errors.items():
+            print("runner '%s': %s" % (w, e), file=sys.stderr)
+        counts = {}
+        for r in report:
+            counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+        print("-- %s" % ", ".join("%s %d" % kv for kv in sorted(counts.items())))
+    return 2 if errors or worst == 2 else worst
+
+
+def cmd_lint(args):
+    path, text = load(args)
+    tasks, runners, problems = parse(text)
+    issues = lint(tasks, runners, problems)
+    print_issues(path, issues)
+    if not issues:
+        print("lint ok: %d tasks, runners: %s" % (len(tasks), ", ".join(sorted(dict(BUILTIN_RUNNERS, **runners)))))
+    return 2 if issues else 0
+
+
+def title_marks(t, tasks):
+    """What list and ui add after a title: who started it, what blocks it."""
+    marks = "  [started %s]" % t.started_by() if t.status == "in-progress" else ""
+    blocking = open_blockers(t, tasks) if t.status not in ("done", "dropped") else []
+    return marks + ("  [blocked by %s]" % ", ".join(b.id for b in blocking) if blocking else "")
+
+
+def cmd_list(args):
+    path, text = load(args)
+    every, _, _ = parse(text)
+    if args.ready:
+        tasks = [t for t in every if t.status == "open" and not open_blockers(t, every)]
+    else:
+        tasks = [t for t in every if args.all or t.status not in ("done", "dropped")]
+    row = "%-6s %-11s %-11s %-11s %-17s %s%s"
+    if tasks:
+        print(row % ("ID", "STATUS", "ADDED", "ENDED", "WHERE", "TITLE", ""))
+    for t in tasks:
+        kinds = ",".join(sorted({w or "?" for w, _ in t.checks()})) or "-"
+        print(row % (t.id or "-", t.status, t.added_on(), t.date or "", kinds, t.title, title_marks(t, every)))
+    return 0
+
+
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+FIELD_START_RE = re.compile(r"^\s*- ([a-z][a-z-]*):\s?(.*)$")
+
+
+def code_span(cmd):
+    """Inline code that survives backticks inside the command."""
+    n = max([len(x) for x in re.findall(r"`+", cmd)] + [0]) + 1
+    pad = " " if cmd.startswith("`") or cmd.endswith("`") else ""
+    return "%s%s%s%s%s" % ("`" * n, pad, cmd, pad, "`" * n)
+
+
+def show_markdown(task, block):
+    """One task as Markdown: a heading, a status line, then its fields. Verify
+    commands go in code spans so * and _ in them aren't read as emphasis; notes
+    keep their own Markdown (bold, lists, ...)."""
+    label, context = split_head(block[0].strip()[6:] if block[0].lstrip().startswith("- [") else block[0])
+    out = ["## %s" % (task.id + " " + task.title if task.id else task.title), ""]
+    meta = ["**%s**" % task.status] + ([context] if context else [])
+    if task.date:
+        meta.append(task.date)
+    if task.started_by():
+        meta.append("started " + task.started_by())
+    out += [" · ".join(meta), ""]
+    for line in block[1:]:
+        m = FIELD_START_RE.match(line)
+        if not m:
+            out.append(line[2:] if line.startswith("  ") else line)
+            continue
+        key, value = m.groups()
+        if key == "verify":
+            w = WHERE_RE.match(value.strip())
+            where, cmd = (w.group(1), w.group(2).strip()) if w else ("?", value.strip())
+            out.append("- **verify** %s: %s" % (where, code_span(cmd)))
+        else:
+            out.append("- **%s:** %s" % (key, value))
+    return "\n".join(out).rstrip() + "\n"
+
+
+def cmd_show(args):
+    path, text = load(args)
+    tasks, _, _ = parse(text)
+    lines = text.splitlines()
+    parts = []
+    for ident in args.ids:
+        t = find_task(tasks, ident)
+        block = [CONTROL_RE.sub("", l) for l in lines[t.line_no - 1:t.end_line]]
+        parts.append(show_markdown(t, block))
+    md = "\n".join(parts)
+    render = os.environ.get("TASKS_RENDER")
+    argv = shlex.split(render) if render else (["glow", "-"] if shutil.which("glow") else None)
+    if not args.raw and argv and sys.stdout.isatty():
+        try:
+            return subprocess.run(argv, input=md, text=True).returncode
+        except OSError as e:
+            print("tasks: renderer %r failed (%s), printing Markdown" % (argv[0], e), file=sys.stderr)
+    sys.stdout.write(md)
+    return 0
+
+
+def cmd_next_id(args):
+    path, text = load(args)
+    tasks, _, _ = parse(text)
+    nums = [int(t.id[2:]) for t in tasks if t.id]
+    print("T-%03d" % (max(nums) + 1 if nums else 1))
+    return 0
+
+
+def cmd_close(args):
+    path, text = load(args)
+    tasks, runners, _ = parse(text)
+    t = find_task(tasks, args.id)
+    if t.status == "done":
+        print("%s is already done (%s)" % (t.id, t.date))
+        return 0
+    if t.status == "dropped":
+        print("%s is dropped; reopen it first" % t.id, file=sys.stderr)
+        return 1
+    if args.force and not args.why:
+        print("--force needs --why TEXT", file=sys.stderr)
+        return 3
+    report, errors = evaluate([t], runners, os.path.dirname(os.path.abspath(path)), timeout=args.timeout)
+    r = report[0]
+    for d in r["details"]:
+        print("  %-5s %s: %s" % ("pass" if d["rc"] == 0 else "rc=%d" % d["rc"], d["where"], d["command"]))
+    extra = []
+    if r["checks"] in ("fail", "error"):
+        reason = "verify fails" if r["checks"] == "fail" else "runner unreachable (%s)" % "; ".join(errors.values())
+        if not args.force:
+            print("%s: %s, not closing (--force --why TEXT to close anyway)" % (t.id, reason), file=sys.stderr)
+            return 1
+        extra.append(field_line("forced", "%s; closed anyway by %s %s: %s" % (reason, who(args.by), today(), args.why)))
+    if r["manual"]:
+        for w, c in t.checks():
+            if w == MANUAL:
+                print("  manual: %s" % c)
+        if not confirm("%s: confirm the manual check(s) above?" % t.id, args.yes):
+            print("%s: manual check not confirmed, not closing (--yes to confirm)" % t.id, file=sys.stderr)
+            return 1
+        extra.append(field_line("confirmed", "manual by %s %s" % (who(args.by), today())))
+    elif r["checks"] == "no-verify":
+        if not confirm("%s has no verify line; close it anyway?" % t.id, args.yes):
+            print("%s: no verify line, not closing (--yes to close anyway)" % t.id, file=sys.stderr)
+            return 1
+        extra.append(field_line("confirmed", "no verify; closed by %s %s" % (who(args.by), today())))
+    lines = text.splitlines()
+    block = take_block(lines, t)
+    label, context = split_head(block[0][6:])
+    block[0] = head_line(True, label, context, struck=True, date=today())
+    put_block(lines, "done", block + extra, top=True)
+    save(path, text, lines)
+    print("closed %s %s" % (t.id, t.title))
+    print("commit trailer: Closes: %s" % t.id)
+    return 0
+
+
+def cmd_drop(args):
+    path, text = load(args)
+    tasks, _, _ = parse(text)
+    t = find_task(tasks, args.id)
+    if t.status in ("done", "dropped"):
+        print("%s is already %s; reopen it first" % (t.id, t.status), file=sys.stderr)
+        return 1
+    lines = text.splitlines()
+    block = take_block(lines, t)
+    label, context = split_head(block[0][6:])
+    block[0] = head_line(False, label, context, struck=True, date=today(), dropped=True)
+    block.append(field_line("dropped", "%s (%s %s)" % (args.why, who(args.by), today())))
+    put_block(lines, "done", block, top=True)
+    save(path, text, lines)
+    print("dropped %s %s" % (t.id, t.title))
+    print("commit trailer: Refs: %s" % t.id)
+    return 0
+
+
+def cmd_reopen(args):
+    path, text = load(args)
+    tasks, _, _ = parse(text)
+    t = find_task(tasks, args.id)
+    if t.status not in ("done", "dropped"):
+        print("%s is %s, nothing to reopen" % (t.id, t.status))
+        return 0
+    was = "%s %s" % (t.status, t.date or "?")
+    lines = text.splitlines()
+    block = take_block(lines, t)
+    label, context = split_head(block[0][6:])
+    block[0] = head_line(False, label, context)
+    block.append(field_line("reopened", "%s by %s, was %s%s" % (today(), who(args.by), was,
+                                                                 (": " + args.why) if args.why else "")))
+    put_block(lines, "waiting on" if args.waiting else "active", block)
+    save(path, text, lines)
+    print("reopened %s %s (was %s)" % (t.id, t.title, was))
+    print("commit trailer: Refs: %s" % t.id)
+    return 0
+
+
+def cmd_start(args):
+    path, text = load(args)
+    tasks, _, _ = parse(text)
+    t = find_task(tasks, args.id)
+    if t.status in ("done", "dropped"):
+        print("%s is %s; reopen it first" % (t.id, t.status), file=sys.stderr)
+        return 1
+    me = who(args.by)
+    claim = t.started_by()
+    if claim:
+        holder = claim.split(" by ", 1)[-1]
+        if holder == me:
+            print("%s already in progress (%s)" % (t.id, claim))
+            return 0
+        if not args.force:
+            print("%s is in progress by %s; --force to take it over" % (t.id, claim), file=sys.stderr)
+            return 1
+    blocking = ["%s (%s)" % (b.id, b.status) for b in open_blockers(t, tasks)]
+    if blocking and not args.force:
+        print("%s is blocked by %s; --force to start anyway" % (t.id, ", ".join(blocking)), file=sys.stderr)
+        return 1
+    lines = text.splitlines()
+    block = take_block(lines, t)
+    note = "%s by %s" % (today(), me)
+    if claim:
+        note += " (took over from %s)" % claim
+    elif blocking:
+        note += " (still blocked by %s)" % ", ".join(blocking)
+    block.append(field_line("started", note))
+    if t.section == "active":
+        lines[t.line_no - 1:t.line_no - 1] = block        # stays where it was
+    else:
+        put_block(lines, "active", block)                 # from Waiting On / Someday
+    save(path, text, lines)
+    print("started %s %s (%s)" % (t.id, t.title, note))
+    print("commit trailer: Refs: %s" % t.id)
+    return 0
+
+
+def verify_problem(v, runners):
+    """Why '<where>: <command>' can't be a verify line, or None."""
+    m = WHERE_RE.match(v.strip())
+    if not m:
+        return "--verify needs '<where>: <command>': %s" % v
+    if m.group(1) == MANUAL:
+        return None
+    if m.group(1) not in dict(BUILTIN_RUNNERS, **runners):
+        return "no runner '%s' in this file (add it under ## Runners)" % m.group(1)
+    why = unsafe_reason(m.group(2))
+    return "unsafe verify (%s): %s" % (why, v) if why else None
+
+
+def same_checks(verify, tasks):
+    """Tasks that already have all of these checks: they'd pass and fail together,
+    so probably the same task. Spacing is ignored, and case in manual ones."""
+    def key(v):
+        v = " ".join(v.split())
+        return v.lower() if v.startswith(MANUAL + ":") else v
+    new = {key(v) for v in verify}
+    return [t for t in tasks if new and new <= {key(v) for v in t.values("verify")}]
+
+
+def cmd_add(args):
+    path, text = load(args)
+    tasks, runners, _ = parse(text)
+    for v in args.verify:
+        problem = verify_problem(v, runners)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 3
+    nums = [int(t.id[2:]) for t in tasks if t.id]
+    new_id = "T-%03d" % (max(nums) + 1 if nums else 1)
+    context = ", ".join(x for x in [args.area, args.context] if x)
+    block = [head_line(False, "%s %s" % (new_id, args.title.strip()), context)]
+    for b in args.blocked_by:
+        ids, *reason = REASON_RE.split(b.strip(), maxsplit=1)
+        refs = ", ".join("T-%03d" % normalize_id(x) for x in ids.split(",") if x.strip())
+        block.append(field_line("blocked-by", " - ".join([refs] + reason)))
+    block += [field_line("verify", v.strip()) for v in args.verify]
+    if args.notes:
+        block.append(field_line("notes", args.notes))
+    block.append(field_line("added", "%s by %s" % (today(), who(args.by))))
+    if not args.verify:
+        print("note: no --verify given; add one if the task can be checked", file=sys.stderr)
+    lines = text.splitlines()
+    put_block(lines, "waiting on" if args.waiting else "someday" if args.someday else "active", block)
+    save(path, text, lines)
+    print("added %s %s" % (new_id, args.title.strip()))
+    for t in same_checks(args.verify, tasks):
+        print("note: %s (%s) has the same check%s; %s" % (
+            t.id or t.title, t.status, "s" if len(args.verify) > 1 else "",
+            "did you mean to reopen it?" if t.status in ("done", "dropped") else "is this a duplicate?"),
+            file=sys.stderr)
+    return 0
+
+
+def editor():
+    cmd = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    return shlex.split(cmd) if cmd else ["nano" if shutil.which("nano") else "vi"]
+
+
+def edit_problem(old, block, text, new_text):
+    """Why this edited block can't replace task old, or None."""
+    if not block:
+        return "nothing left; use tasks drop to drop a task"
+    tasks, _, _ = parse("## %s\n%s" % (SECTION_TITLES[old.section], "\n".join(block)))
+    if len(tasks) != 1 or tasks[0].line_no != 2:
+        return "it must stay one task, starting with its '- [ ] **%s ...**' line" % old.id
+    new = tasks[0]
+    if new.end_line != len(block) + 1:
+        return "line %d isn't part of the task (fields look like '  - notes: ...')" % new.end_line
+    if new.id != old.id:
+        return "the id must stay %s" % old.id
+    if (new.checked, new.dropped, new.date) != (old.checked, old.dropped, old.date):
+        return "status and date can't be edited here; use close, drop or reopen"
+    if [f for f in new.fields if f[0] in HISTORY] != [f for f in old.fields if f[0] in HISTORY]:
+        return "the history lines (%s) can't be edited" % ", ".join(sorted(HISTORY))
+    had = {m for _, tid, m in lint(*parse(text)) if tid == old.id}
+    added = [m for _, tid, m in lint(*parse(new_text)) if tid == old.id and m not in had]
+    return "; ".join(added) or None
+
+
+def edit_task(path, ident):
+    """Edit one task in the user's editor, on this terminal. Returns (exit code, message)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    old = find_task(parse(text)[0], ident)
+    before = text.splitlines()[old.line_no - 1:old.end_line]
+    fd, tmp = tempfile.mkstemp(prefix=old.id + "-", suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(before) + "\n")
+    argv = editor()
+    while True:
+        handler = signal.signal(signal.SIGINT, lambda *_: None)     # ctrl-c is the editor's
+        try:
+            rc = subprocess.run(argv + [tmp]).returncode
+        except OSError as e:
+            os.unlink(tmp)
+            return 2, "can't run the editor %r (%s); set $EDITOR" % (argv[0], e.strerror)
+        finally:
+            signal.signal(signal.SIGINT, handler)
+        problem = None
+        try:
+            with open(tmp, encoding="utf-8") as f:
+                block = f.read().rstrip().splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            problem = "can't read the edited text: %s" % e
+        if not problem and block == before:
+            os.unlink(tmp)
+            return 0, ("%s: nothing changed (if your editor opens its own window, it has to wait: "
+                       "EDITOR='code --wait')" % old.id)
+        if not problem and rc != 0:
+            return 1, "%s: the editor ended with exit %d, not saved; your text is in %s" % (old.id, rc, tmp)
+        if not problem:
+            with open(path, encoding="utf-8") as f:                 # others may have edited other tasks
+                text = f.read()
+            lines = text.splitlines()
+            same = [t for t in parse(text)[0] if t.id == old.id]
+            if len(same) != 1 or lines[same[0].line_no - 1:same[0].end_line] != before:
+                return 1, "%s changed in the file meanwhile, not saved; your text is in %s" % (old.id, tmp)
+            lines[same[0].line_no - 1:same[0].end_line] = block
+            problem = edit_problem(same[0], block, text, "\n".join(lines) + "\n")
+        if not problem:
+            try:
+                save(path, text, lines)
+                os.unlink(tmp)
+                return 0, "edited %s %s" % (old.id, find_task(parse("\n".join(lines))[0], old.id).title)
+            except RuntimeError as e:
+                problem = str(e)
+        print("%s: not saved: %s" % (old.id, CONTROL_RE.sub("", problem)), file=sys.stderr)
+        if not confirm("Edit it again?", False):
+            return 1, "%s not saved; your text is in %s" % (old.id, tmp)
+
+
+def cmd_edit(args):
+    path, _ = load(args)
+    if not sys.stdin.isatty():
+        print("tasks edit needs a terminal; edit the task's lines in the file, then run tasks lint", file=sys.stderr)
+        return 2
+    rc, message = edit_task(path, args.id)
+    print(message, file=sys.stderr if rc else sys.stdout)
+    return rc
+
+
+# ---- console board -------------------------------------------------------------
+
+UI_HELP = """\
+A full-screen board for people: the columns of `tasks check`, filled in while
+the checks run in the background, and ADDED if the window is wide enough. Every key runs the same command you'd type,
+so the same refusals apply (there is no --force here; use the command line).
+
+keys:
+  up/down, k/j   move (also PgUp, PgDn, Home, End)
+  enter          show the task in full, with the output of its last check
+  c              check the selected task
+  shift-c        check all tasks (also done when the board opens)
+  x              close it: runs its checks first, asks about manual ones
+  s              start it (claim it)
+  r              reopen a done or dropped task
+  a              add a task (asks for a title and checks)
+  e              edit it in your editor ($EDITOR, else nano)
+  f              next view: unfinished, ready (open and not blocked), all.
+                 DONE-BUT-FAILING and ERROR are shown in every view
+  esc            cancel a question, leave the task view, clear a message
+  q              quit
+
+while typing:
+  left/right     move; by word with ctrl or alt (option); Home, End for the ends
+  ctrl-w, ctrl-u, ctrl-k   delete the word before, all before, all after
+
+The file is read again whenever it changes on disk. Checks have no terminal
+here, so ssh can't ask for a passphrase: use an agent, or `tasks check`.
+"""
+
+
+def cell_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def clean(s):
+    """Text from the file or a command, safe to put on the screen as one line."""
+    return CONTROL_RE.sub("", s.expandtabs(4).replace("\n", " "))
+
+
+def clip(s, width):
+    used = 0
+    for i, ch in enumerate(s):
+        used += cell_width(ch)
+        if used > width:
+            return s[:i]
+    return s
+
+
+def wrap(s, width):
+    """Lines of at most width cells, broken at spaces where possible."""
+    out, width = [], max(width, 2)
+    while True:
+        head = clip(s, width)
+        if len(head) == len(s):
+            return out + [s]
+        cut = head.rfind(" ") if s[len(head)] != " " else len(head)
+        if cut <= 0 or not head[:cut].strip():
+            cut = len(head)
+        out.append(s[:cut])
+        s = s[cut:].lstrip(" ")
+
+
+def edit_line(text, at, key):
+    """(text, cursor) after an editing key or a typed character."""
+    left = len(re.sub(r"\S+\s*$", "", text[:at]))                  # start of the word before
+    right = at + re.match(r"\s*\S*", text[at:]).end()              # end of the word after
+    moves = {"left": max(at - 1, 0), "right": min(at + 1, len(text)), "home": 0, "end": len(text),
+             "word-left": left, "word-right": right}
+    if key in moves:
+        return text, moves[key]
+    cuts = {"backspace": (max(at - 1, 0), at), "delete": (at, at + 1), "del-word": (left, at),
+            "del-before": (0, at), "del-after": (at, len(text))}
+    if key in cuts:
+        a, b = cuts[key]
+        return text[:a] + text[b:], a
+    if isinstance(key, str) and len(key) == 1 and key.isprintable():
+        return text[:at] + key + text[at:], at + 1
+    return text, at
+
+
+class Job:
+    """One `tasks` command in the background. It gets its own session: nothing in
+    it can reach the terminal (ssh would prompt over the board). stop() ends the
+    command and its runners; a check already running may go on until its own
+    timeout, harmless as checks are read-only. Output goes to files, so a full pipe can't block it."""
+
+    def __init__(self, label, argv, ids=()):
+        self.label = label
+        self.ids = ids                  # tasks being checked: {id: its verify lines now}
+        self.began = time.time()
+        self.out, self.err = tempfile.TemporaryFile("w+"), tempfile.TemporaryFile("w+")
+        self.proc = subprocess.Popen([sys.executable, os.path.realpath(__file__)] + argv,
+                                     stdin=subprocess.DEVNULL, stdout=self.out, stderr=self.err,
+                                     start_new_session=True)
+
+    def done(self):
+        return self.proc.poll() is not None
+
+    def output(self):
+        texts = []
+        for f in (self.out, self.err):
+            f.seek(0)
+            texts.append(f.read())
+            f.close()
+        return self.proc.returncode, texts[0], texts[1]
+
+    def stop(self):
+        if not self.done():
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            self.proc.wait()
+
+
+class Board:
+    """What the board knows and does; BoardScreen draws it and reads the keys."""
+
+    VIEWS = ("unfinished", "ready", "all")
+
+    def __init__(self, path):
+        self.every = []                 # all tasks; self.tasks are those in this view
+        self.view = self.VIEWS[0]
+        self.path = os.path.abspath(path)
+        self.by = os.environ.get("TASKS_BY") or "user"
+        self.tasks, self.runners, self.lines, self.stamp = [], {}, [], None
+        self.results = {}               # id -> (its verify lines when checked, report entry)
+        self.check_job = self.edit_job = None
+        self.after_edit = None
+        self.message, self.bad = [], False
+        self.cursor = 0
+        self.reload()
+
+    # -- state --
+    def say(self, text, bad=False):
+        self.message, self.bad = [clean(l) for l in text.splitlines() if l.strip()], bad
+
+    def reload(self):
+        """Read the file if it changed; the cursor stays on its task."""
+        try:
+            st = os.stat(self.path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if stamp == self.stamp:
+                return False
+            with open(self.path, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            self.say("can't read the file: %s" % e, bad=True)
+            return False
+        at = self.current()
+        self.stamp, self.lines = stamp, text.splitlines()
+        self.every, self.runners, _ = parse(text)
+        self.refilter(at)
+        return True
+
+    def refilter(self, at=None):
+        """Pick the tasks of this view; the cursor stays on its task, or else its place."""
+        at = at or self.current()
+        self.tasks = [t for t in self.every if self.visible(t)]
+        if at and at.id:
+            self.select(at.id)
+        self.move(0)
+
+    def visible(self, t):
+        if self.view == "all":
+            return True
+        checks, r = self.results.get(t.id, (None, None))     # the last result, also while checking again
+        if r and checks == t.checks() and verdict_for(t.status, r["checks"]) in ("DONE-BUT-FAILING", "ERROR"):
+            return True
+        if self.view == "ready":
+            return t.status == "open" and not open_blockers(t, self.every)
+        return t.status not in ("done", "dropped")
+
+    def next_view(self):
+        self.view = self.VIEWS[(self.VIEWS.index(self.view) + 1) % len(self.VIEWS)]
+        self.refilter()
+
+    def current(self):
+        return self.tasks[self.cursor] if self.cursor < len(self.tasks) else None
+
+    def move(self, by):
+        self.cursor = max(0, min(self.cursor + by, len(self.tasks) - 1))
+
+    def select(self, ident):
+        for i, t in enumerate(self.tasks):
+            if t.id == ident:
+                self.cursor = i
+
+    def state(self, t):
+        """(verdict, check) of a task; check is '...' while running, '-' if not run."""
+        checks = t.checks()
+        if t.status == "dropped":
+            state = "skipped"
+        elif not checks:
+            state = "no-verify"
+        elif all(w == MANUAL for w, _ in checks):
+            state = "manual"
+        elif self.check_job and t.id in self.check_job.ids:
+            return "", "..."
+        elif t.id in self.results and self.results[t.id][0] == checks:
+            state = self.results[t.id][1]["checks"]
+        else:
+            return "", "-"
+        return verdict_for(t.status, state), state
+
+    # -- actions --
+    def check(self, t=None):
+        if self.check_job:
+            self.say("still checking; wait for it to finish")
+            return
+        if t and self.state(t)[1] in ("skipped", "no-verify", "manual"):
+            self.say("%s: no check to run (%s)" % (t.id, self.state(t)[1]))
+            return
+        ids = {x.id: x.checks() for x in ([t] if t else self.every)}
+        self.check_job = Job("checking " + (t.id if t else "all"),
+                             ["check", "-f", self.path, "--json", "-v"] + (["--only", t.id] if t else []), ids)
+
+    def edit(self, label, argv, after=None):
+        """Run an editing command; one at a time, each reads the file afresh."""
+        if self.edit_job:
+            self.say("still %s; wait for it to finish" % self.edit_job.label)
+            return
+        self.message, self.after_edit = [], after
+        self.edit_job = Job(label, argv)
+
+    def close(self, t, yes=False):
+        self.edit("closing " + t.id, ["close", "-f", self.path, "--by=" + self.by] + ["--yes"] * yes + [t.id],
+                  lambda ok, out: self.closed(t, ok, out))
+
+    def closed(self, t, ok, out):
+        """close ran the checks too: show what it found."""
+        new = "pass" if ok else "fail" if "verify fails" in out else None
+        old = self.results.get(t.id)
+        if new and not (old and old[0] == t.checks() and old[1]["checks"] == new):
+            self.results[t.id] = (t.checks(), {"checks": new, "details": []})
+
+    def start(self, t):
+        self.edit("starting " + t.id, ["start", "-f", self.path, "--by=" + self.by, t.id])
+
+    def reopen(self, t, why):
+        self.edit("reopening " + t.id, ["reopen", "-f", self.path, "--by=" + self.by] +
+                  (["--why=" + why] if why else []) + [t.id])
+
+    def add(self, title, verify):
+        def select_new(ok, out):
+            m = ok and re.match(r"added (T-\d+)", out)
+            if m:
+                self.select(m.group(1))
+        self.edit("adding", ["add", "-f", self.path, "--by=" + self.by] + ["--verify=" + v for v in verify] + ["--", title], select_new)
+
+    def pump(self):
+        """Take in finished jobs and file changes. True if something changed."""
+        changed = False
+        if self.check_job and self.check_job.done():
+            job, self.check_job = self.check_job, None
+            self.take_report(job)
+            self.refilter()
+            changed = True
+        if self.edit_job and self.edit_job.done():
+            job, self.edit_job = self.edit_job, None
+            rc, out, err = job.output()
+            at = self.cursor
+            self.reload()
+            added = re.match(r"added (T-\d+)", out)
+            if rc == 0 and added and added.group(1) not in [t.id for t in self.tasks]:
+                self.view = "all"            # don't hide what was just added
+                self.refilter()
+            if rc == 0 and job.label.startswith("closing"):
+                self.cursor = at             # stay here, don't follow it down to Done
+                self.move(0)
+            if self.after_edit:
+                self.after_edit(rc == 0, out + err)
+                self.refilter()
+            self.say(out + err if rc == 0 else err or out, bad=rc != 0)
+            changed = True
+        if self.edit_job:                    # it may have written already; its end reads the file
+            return changed
+        return self.reload() or changed
+
+    def take_report(self, job):
+        rc, out, err = job.output()
+        try:
+            data = json.loads(out)
+        except ValueError:                   # lint problems, or it crashed
+            self.say(out + err or "check failed (exit %s)" % rc, bad=True)
+            return
+        for r in data["tasks"]:
+            if r["id"] in job.ids:
+                self.results[r["id"]] = (job.ids[r["id"]], r)
+        if data["runner_errors"]:
+            self.say("\n".join("runner '%s': %s" % kv for kv in data["runner_errors"].items()), bad=True)
+        elif len(job.ids) == 1:
+            for r in data["tasks"]:
+                self.say("%s: %s" % (r["id"], r["checks"]), bad=r["checks"] != "pass")
+
+    def details(self, t):
+        """The task in full, as lines: what `tasks show` prints, then the last check."""
+        out = show_markdown(t, self.lines[t.line_no - 1:t.end_line]).splitlines()
+        checks, r = self.results.get(t.id, (None, None))
+        if r and checks == t.checks() and r["details"]:
+            out += ["", "## Last check: %s" % r["checks"], ""]
+            for d in r["details"]:
+                out.append("%-5s %s: %s" % ("pass" if d["rc"] == 0 else "rc=%d" % d["rc"], d["where"], d["command"]))
+                out += ["    | " + o for o in d["output"] if o.strip()]
+        return [clean(l) for l in out]
+
+    def stop(self):
+        for job in (self.check_job, self.edit_job):
+            if job:
+                job.stop()
+
+
+class BoardScreen:
+    ROW = "%-17s %-6s %-11s %-9s %s%s"
+    WIDE = 110                           # from this width there's room for the ADDED column
+    KEYS = ["this task:  enter show  c check  x close  s start  r reopen  e edit",
+            "all tasks:  shift-c check all  a add  f view  q quit"]
+
+    def __init__(self, stdscr, board):
+        import curses
+        self.c, self.scr, self.board = curses, stdscr, board
+        self.top = 0
+        self.view = None                     # [task id, first line shown] while showing a task
+        self.question = None                 # [lines, (typed text, cursor) or None]
+        self.editing = {
+            curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right", "\x02": "left", "\x06": "right",
+            curses.KEY_HOME: "home", curses.KEY_END: "end", "\x01": "home", "\x05": "end",
+            curses.KEY_BACKSPACE: "backspace", "\x7f": "backspace", "\b": "backspace",
+            curses.KEY_DC: "delete", "\x04": "delete",
+            "\x17": "del-word", "\x15": "del-before", "\x0b": "del-after"}
+        curses.curs_set(0)
+        self.color = {}
+        if curses.has_colors():
+            curses.use_default_colors()
+            for n, (name, col) in enumerate([("bad", curses.COLOR_RED), ("warn", curses.COLOR_YELLOW),
+                                             ("good", curses.COLOR_GREEN)], 1):
+                curses.init_pair(n, col, -1)
+                self.color[name] = curses.color_pair(n)
+        stdscr.timeout(200)                  # wake up for finished jobs and file changes
+
+    # -- drawing --
+    def put(self, y, text, attr=0, fill=False, x=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h:
+            s = clip(text, w - 1 - x)
+            if fill:
+                s += " " * (w - 1 - x - sum(map(cell_width, s)))
+            try:
+                self.scr.addstr(y, x, s, attr)
+            except self.c.error:             # window shrank meanwhile
+                pass
+
+    def draw(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        if self.view:
+            self.draw_view(h, w)
+        else:
+            self.draw_list(h, w)
+        self.scr.refresh()
+
+    def draw_list(self, h, w):
+        b, A = self.board, self.c
+        busy = ["%s %ds" % (j.label, time.time() - j.began) for j in (b.edit_job, b.check_job) if j]
+        views = " ".join("[%s]" % v if v == b.view else v for v in b.VIEWS)
+        hidden = len(b.every) - len(b.tasks)
+        self.put(0, "   ".join([views] + ["%d hidden" % hidden] * bool(hidden) + ["%s ..." % x for x in busy] +
+                               [clean(b.path)]), A.A_DIM)
+        added = lambda s: "%-11s " % s if w >= self.WIDE else ""
+        self.put(1, self.ROW % ("VERDICT", "ID", "STATUS", "CHECK", added("ADDED"), "TITLE"), A.A_BOLD)
+        if self.question:
+            lines, typed = self.question
+            foot = [x for l in lines for x in wrap(l, w - 1)]
+            if typed is not None:
+                text, at = typed
+                before = "> " + self.tail(text[:at], w - 6)         # scrolls so the cursor stays visible
+                foot.append(before + text[at:])
+            attr = A.A_BOLD
+        else:
+            foot = [x for l in b.message for x in wrap(l, w - 1)]
+            attr = self.color.get("bad", A.A_BOLD) if b.bad else 0
+        keys = ["esc cancel"] if self.question else self.KEYS if h >= 8 else self.KEYS[:1]
+        end = h - len(keys)                  # the line below the message or question
+        foot = foot[-max(1, end - 4):]       # at least one task stays visible
+        rows = max(1, end - 3 - len(foot))
+        self.top = max(0, min(max(self.top, b.cursor - rows + 1), b.cursor, max(0, len(b.tasks) - rows)))
+        for y, t in enumerate(b.tasks[self.top:self.top + rows], 2):
+            verdict, check = b.state(t)
+            look = {"OPEN-BUT-PASSING": "warn", "DONE-BUT-FAILING": "bad", "ERROR": "bad"}.get(verdict)
+            attrs = self.color.get(look, A.A_BOLD) if look else 0
+            if self.top + y - 2 == b.cursor:
+                attrs |= A.A_REVERSE
+            self.put(y, self.ROW % (verdict, t.id or "-", t.status, check, added(t.added_on()),
+                                    clean(t.title + title_marks(t, b.every))), attrs, fill=True)
+        if not b.tasks:
+            self.put(2, "nothing in this view; f shows the next one" if b.every else "no tasks yet; a adds one")
+        for i, l in enumerate(foot):
+            self.put(end - len(foot) + i, l, attr)
+        if self.question and typed is not None:
+            self.put(end - 1, text[at:at + 1] or " ", A.A_REVERSE, x=sum(map(cell_width, before)))
+        for i, l in enumerate(keys):
+            self.put(end + i, l, A.A_DIM)
+
+    @staticmethod
+    def tail(s, width):
+        while sum(map(cell_width, s)) > width > 0:
+            s = s[1:]
+        return s
+
+    def draw_view(self, h, w):
+        t = next((x for x in self.board.every if x.id == self.view[0]), None)
+        if t is None:                        # gone from the file meanwhile
+            self.view = None
+            return self.draw_list(h, w)
+        lines = [x for l in self.board.details(t) for x in wrap(l, w - 1)]
+        self.view[1] = max(0, min(self.view[1], len(lines) - (h - 1)))
+        for y, l in enumerate(lines[self.view[1]:self.view[1] + h - 1]):
+            self.put(y, l, self.c.A_BOLD if l.startswith("## ") else 0)
+        self.put(h - 1, "up/down scroll  esc back", self.c.A_DIM)
+
+    # -- keys --
+    def key(self):
+        """The next key: a character, a curses key code, or word-left/word-right.
+        None when there was none."""
+        self.board.pump()
+        self.draw()
+        try:
+            k = self.scr.get_wch()
+        except self.c.error:
+            return None
+        if k == "\x1b":
+            return self.escape()
+        if isinstance(k, int):               # ctrl/alt+arrow, where terminfo knows them
+            name = self.c.keyname(k)
+            if name in (b"kLFT5", b"kLFT3"):
+                return "word-left"
+            if name in (b"kRIT5", b"kRIT3"):
+                return "word-right"
+        return k
+
+    def escape(self):
+        """Esc alone, or a key that starts with it and that curses doesn't know. Those
+        must not pass for Esc (cancel), nor the rest of them for typed text."""
+        seq = ""
+        self.scr.timeout(0)                  # the rest of a key is already there
+        try:
+            while not re.fullmatch(r"[^\[O]|[\[O][0-9;?]*[^0-9;?]", seq):
+                k = self.scr.get_wch()
+                if not isinstance(k, str):
+                    return None              # alt + a key curses knows
+                seq += k
+        except self.c.error:                 # nothing more
+            pass
+        finally:
+            self.scr.timeout(200)
+        if not seq:
+            return "\x1b"
+        if seq == "b" or re.fullmatch(r"[\[O](1;)?[359]D", seq):
+            return "word-left"
+        if seq == "f" or re.fullmatch(r"[\[O](1;)?[359]C", seq):
+            return "word-right"
+        return {"[H": self.c.KEY_HOME, "OH": self.c.KEY_HOME, "[1~": self.c.KEY_HOME, "[7~": self.c.KEY_HOME,
+                "[F": self.c.KEY_END, "OF": self.c.KEY_END, "[4~": self.c.KEY_END, "[8~": self.c.KEY_END,
+                "[3~": self.c.KEY_DC}.get(seq)      # terminals differ from their terminfo here
+
+    def ask(self, *lines):
+        """A line of text, or None if cancelled. Jobs keep running meanwhile."""
+        self.question = [[clean(l) for l in lines], ("", 0)]
+        try:
+            while True:
+                k = self.key()
+                if k == "\x1b":
+                    return None
+                if k in ("\n", "\r", self.c.KEY_ENTER):
+                    return self.question[1][0].strip()
+                self.question[1] = edit_line(*self.question[1], self.editing.get(k, k))
+        finally:
+            self.question = None
+
+    def yes(self, *lines):
+        self.question = [[clean(l) for l in lines[:-1]] + [clean(lines[-1]) + " [y/N]"], None]
+        try:
+            while True:
+                k = self.key()
+                if k is not None and k != self.c.KEY_RESIZE:
+                    return k in ("y", "Y")
+        finally:
+            self.question = None
+
+    def close(self, t):
+        manual = [c for w, c in t.checks() if w == MANUAL]
+        ask = manual or not t.checks()
+        if not ask or t.status in ("done", "dropped"):
+            return self.board.close(t)
+        if manual:
+            ok = self.yes(*["manual: " + c for c in manual] + ["%s: did you check the above?" % t.id])
+        else:
+            ok = self.yes("%s has no verify line; close it anyway?" % t.id)
+        now = next((x for x in self.board.every if x.id == t.id), None)
+        if not ok:
+            self.board.say("%s: not confirmed, not closed" % t.id)
+        elif now is None or now.checks() != t.checks():
+            self.board.say("%s changed in the file meanwhile, not closed; look again" % t.id, bad=True)
+        else:
+            self.board.close(t, yes=True)
+
+    def edit(self, t):
+        """Hand the terminal to the editor, then take it back."""
+        b = self.board
+        if b.edit_job:
+            return b.say("still %s; wait for it to finish" % b.edit_job.label)
+        self.c.def_prog_mode()
+        self.c.endwin()
+        try:
+            rc, message = edit_task(b.path, t.id)
+        except (OSError, ValueError, LookupError) as e:
+            rc, message = 2, str(e)
+        finally:
+            self.c.reset_prog_mode()
+            self.c.curs_set(0)
+            self.c.flushinp()
+            self.scr.clear()
+        b.reload()
+        b.say(message, bad=rc != 0)
+
+    def add(self):
+        title = self.ask("New task, title:")
+        if not title:
+            return
+        verify, problem = [], None
+        while True:
+            lines = ["New task: " + title] + ["  verify: " + x for x in verify]
+            if problem:
+                lines.append("Not added: " + problem)
+            if verify:
+                lines.append("Press enter to save the task, or type one more check:")
+            else:
+                lines.append("How to check it's done: 'manual: <what to look at>' or 'repo: <command>' "
+                             "(enter = no check):")
+            v = self.ask(*lines)
+            if v is None:
+                return
+            if not v:
+                return self.board.add(title, verify)
+            v = re.sub(r"^([a-z][\w-]*):(?=\S)", r"\1: ", v)      # 'manual:look' is clear enough
+            problem = verify_problem(v, self.board.runners)
+            if not problem and v not in verify:
+                verify.append(v)
+
+    def run(self):
+        b, c = self.board, self.c
+        b.check()
+        while True:
+            k = self.key()
+            page = max(1, self.scr.getmaxyx()[0] - 5)
+            step = {c.KEY_UP: -1, "k": -1, c.KEY_DOWN: 1, "j": 1, c.KEY_PPAGE: -page, c.KEY_NPAGE: page,
+                    c.KEY_HOME: -10 ** 6, c.KEY_END: 10 ** 6}.get(k)
+            enter = k in ("\n", "\r", c.KEY_ENTER)
+            if self.view:
+                if step:
+                    self.view[1] += step
+                elif enter or k in ("\x1b", "q"):
+                    self.view = None
+                continue
+            t = b.current()
+            if step:
+                b.move(step)
+            elif k == "q":
+                if not b.edit_job or self.yes("still %s; quit anyway?" % b.edit_job.label):
+                    return
+            elif k == "\x1b":
+                b.message = []
+            elif k == "C":
+                b.check()
+            elif k == "a":
+                self.add()
+            elif k == "f":
+                b.next_view()
+            elif t and (enter or k in ("c", "x", "s", "r", "e")):
+                if not t.id:
+                    b.say("this task has no T-NNN id; give it one in the file first", bad=True)
+                elif enter:
+                    self.view = [t.id, 0]
+                elif k == "c":
+                    b.check(t)
+                elif k == "x":
+                    self.close(t)
+                elif k == "s":
+                    b.start(t)
+                elif k == "e":
+                    self.edit(t)
+                elif t.status not in ("done", "dropped"):
+                    b.say("%s is %s, nothing to reopen" % (t.id, t.status))
+                else:
+                    why = self.ask("Reopen %s %s. Why? (may be empty)" % (t.id, t.title))
+                    if why is not None:
+                        b.reopen(t, why)
+
+
+def cmd_ui(args):
+    path, _ = load(args)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("tasks ui needs a terminal; use tasks check or tasks list", file=sys.stderr)
+        return 2
+    try:
+        import curses
+    except ImportError:
+        print("tasks ui: this Python has no curses module", file=sys.stderr)
+        return 2
+    locale.setlocale(locale.LC_ALL, "")      # so curses prints UTF-8
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(25)              # esc reacts at once
+    board = Board(path)
+    try:
+        curses.wrapper(lambda scr: BoardScreen(scr, board).run())
+    except KeyboardInterrupt:
+        pass
+    except curses.error as e:
+        print("tasks ui: this terminal can't show it (%s)" % e, file=sys.stderr)
+        return 2
+    finally:
+        board.stop()
+    return 0
+
+
+# ---- main ----------------------------------------------------------------------
+
+COMMANDS = {"check", "list", "show", "close", "drop", "reopen", "start", "add", "lint", "next-id", "ui", "edit"}
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-f", "--file", help="TASKS.md (default: nearest one up to the git root)")
+    raw = argparse.RawDescriptionHelpFormatter   # keeps the epilogs' line breaks
+    ap = argparse.ArgumentParser(prog="tasks", description="Client for TASKS.md (tasks-md format).",
+                                 epilog=CHECK_HELP, formatter_class=raw)
+    sub = ap.add_subparsers(dest="cmd")
+
+    c = sub.add_parser("check", parents=[common], help="run verify checks, report mismatches (default)",
+                       epilog=CHECK_HELP, formatter_class=raw)
+    c.add_argument("path", nargs="?", help="TASKS.md (same as -f)")
+    c.add_argument("--only", help="comma-separated ids")
+    c.add_argument("--where", help="only checks for this runner")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("-v", "--verbose", action="store_true")
+    c.add_argument("--timeout", type=int, default=30, help="seconds per check (default 30)")
+    for compat in ("--lint", "--list", "--next-id"):          # todo-check's old flags
+        c.add_argument(compat, action="store_true", help=argparse.SUPPRESS)
+
+    sub.add_parser("lint", parents=[common], help="check the file only, run nothing")
+    sub.add_parser("next-id", parents=[common], help="print the next free id")
+    li = sub.add_parser("list", parents=[common], help="one line per task",
+                        epilog=LIST_HELP, formatter_class=raw)
+    lg = li.add_mutually_exclusive_group()
+    lg.add_argument("--all", action="store_true", help="include done and dropped (hidden by default)")
+    lg.add_argument("--ready", action="store_true", help="only what can be started now: open and not blocked")
+    li.add_argument("--open", action="store_true", help=argparse.SUPPRESS)  # old flag, now the default
+
+    sub.add_parser("ui", parents=[common], help="full-screen board, for people",
+                   description=UI_HELP, formatter_class=raw)
+
+    sh = sub.add_parser("show", parents=[common], help="one or more tasks in full, rendered (glow if installed)")
+    sh.add_argument("ids", nargs="+", metavar="ID")
+    sh.add_argument("--raw", action="store_true", help="print the Markdown, don't render it")
+
+    ed = sub.add_parser("edit", parents=[common], help="edit a task's lines in $EDITOR (else nano)",
+                        description="Opens the task's lines in $VISUAL, $EDITOR or nano, and saves them if they "
+                                    "pass lint. Id, status and history lines can't be changed here.")
+    ed.add_argument("id")
+
+    cl = sub.add_parser("close", parents=[common], help="close a task (runs its checks first)")
+    cl.add_argument("id")
+    cl.add_argument("--yes", action="store_true", help="confirm manual checks / a missing verify")
+    cl.add_argument("--force", action="store_true", help="close even though checks fail (needs --why)")
+    cl.add_argument("--why")
+    cl.add_argument("--by", help="who confirms (default: $TASKS_BY, 'user' on a terminal, else 'agent')")
+    cl.add_argument("--timeout", type=int, default=30)
+
+    d = sub.add_parser("drop", parents=[common], help="drop a task")
+    d.add_argument("id")
+    d.add_argument("--why", required=True)
+    d.add_argument("--by")
+
+    r = sub.add_parser("reopen", parents=[common], help="reopen a done or dropped task")
+    r.add_argument("id")
+    r.add_argument("--why")
+    r.add_argument("--by")
+    r.add_argument("--waiting", action="store_true", help="to Waiting On instead of Active")
+
+    st = sub.add_parser("start", parents=[common], help="mark a task in-progress (claim it)")
+    st.add_argument("id")
+    st.add_argument("--by", help="who works on it (default: $TASKS_BY, 'user' on a terminal, else 'agent')")
+    st.add_argument("--force", action="store_true", help="start although blocked, or take over someone's claim")
+
+    a = sub.add_parser("add", parents=[common], help="add a task with the next free id")
+    a.add_argument("title")
+    a.add_argument("--verify", action="append", default=[], help="'<where>: <command>', repeatable")
+    a.add_argument("--area")
+    a.add_argument("--context", help="free text after the title (for ..., due ..., since ...)")
+    a.add_argument("--blocked-by", action="append", default=[], metavar="IDS[ - REASON]",
+                   help="comma-separated ids, optionally ' - ' and the reason; repeatable")
+    a.add_argument("--notes")
+    a.add_argument("--by", help="who adds it (default: $TASKS_BY, 'user' on a terminal, else 'agent')")
+    g = a.add_mutually_exclusive_group()
+    g.add_argument("--waiting", action="store_true")
+    g.add_argument("--someday", action="store_true")
+    return ap
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
+        argv = ["check"] + argv
+    args = build_parser().parse_args(argv)
+    if args.cmd == "check":
+        if args.path and not args.file:
+            args.file = args.path
+        if args.lint:
+            args.cmd = "lint"
+        elif args.list:
+            args.cmd, args.all, args.ready = "list", True, False
+        elif args.next_id:
+            args.cmd = "next-id"
+    handler = {"check": cmd_check, "lint": cmd_lint, "list": cmd_list, "show": cmd_show, "next-id": cmd_next_id,
+               "close": cmd_close, "drop": cmd_drop, "reopen": cmd_reopen, "start": cmd_start, "add": cmd_add, "ui": cmd_ui, "edit": cmd_edit}[args.cmd]
+    try:
+        return handler(args)
+    except ValueError as e:
+        print("tasks: %s" % e, file=sys.stderr)
+        return 3
+    except (FileNotFoundError, LookupError, RuntimeError) as e:
+        print("tasks: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

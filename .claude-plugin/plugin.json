@@ -1,0 +1,7 @@
+{
+  "name": "pm-tasks",
+  "description": "The poor man's task manager: one local TASKS.md shared by you and your AI agents, with checks that prove what's really done",
+  "author": { "name": "silviu" },
+  "license": "Apache-2.0",
+  "keywords": ["tasks", "todo", "local", "verification"]
+}

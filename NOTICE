@@ -1,0 +1,15 @@
+tasks-md (published as pm-tasks)
+Copyright 2026 silviu
+
+Licensed under the Apache License 2.0 (LICENSE).
+
+SKILL.md is derived from productivity/skills/task-management/SKILL.md in
+Anthropic's knowledge-work-plugins repository
+(https://github.com/anthropics/knowledge-work-plugins, commit 2d6f7e22dd25),
+licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt). The
+unmodified original is kept in upstream/task-management.SKILL.md.
+
+Modifications (2026-11-21): task IDs, verify: checks and runners, closing
+rules, keeping the Done section, the todo-check script and its workflows; the
+dashboard setup was removed. references/spec.md and scripts/todo-check are
+new work.

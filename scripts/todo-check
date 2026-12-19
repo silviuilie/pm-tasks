@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""todo-check: old name for `tasks check` (same flags). Kept so existing
+habits and scripts keep working."""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+here = os.path.dirname(os.path.realpath(__file__))
+loader = importlib.machinery.SourceFileLoader("tasks_cli", os.path.join(here, "tasks"))
+spec = importlib.util.spec_from_loader("tasks_cli", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+sys.exit(mod.main(["check"] + sys.argv[1:]))
