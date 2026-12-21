@@ -13,6 +13,19 @@ daily use by its author. Published as `pm-tasks`.
 - `upstream/` — the Anthropic skill this forks from, unmodified
 - `SIMILAR-PROJECTS.md` — how it compares with other task projects
 
+## Usage
+
+Add two tasks, each with a check, then close them on the board:
+
+![Two tasks added with tasks add, then closed in tasks ui](docs/misc/demo.gif)
+
+```bash
+tasks add "Push to GitLab" --verify "repo: git branch -r | grep -q gitlab/main"
+tasks add "Mirror with GitHub" --verify "repo: git branch -r | grep -q github/main"
+tasks ui            # x runs the selected task's check, then closes it; q quits
+tasks list --all    # open and done tasks
+```
+
 ## Install as a Claude Code plugin
 
 ```bash
@@ -31,12 +44,12 @@ doesn't run when this folder is linked as a skill (below).
 
 ## Install from a local folder
 
-With the repository in `~/local-projects/tasks-md`:
+With the repository in `~/Projects/AI/tasks-md`:
 
 ```bash
-ln -s ~/local-projects/tasks-md ~/.claude/skills/tasks          # skill, all projects
-ln -s ~/local-projects/tasks-md/scripts/tasks ~/.local/bin/tasks
-ln -s ~/local-projects/tasks-md/scripts/todo-check ~/.local/bin/todo-check
+ln -s ~/Projects/AI/tasks-md ~/.claude/skills/tasks          # skill, all projects
+ln -s ~/Projects/AI/tasks-md/scripts/tasks ~/.local/bin/tasks
+ln -s ~/Projects/AI/tasks-md/scripts/todo-check ~/.local/bin/todo-check
 ```
 
 ## Test
