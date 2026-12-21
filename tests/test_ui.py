@@ -364,8 +364,12 @@ class ScreenTest(Base):
 
     def test_small_terminal(self):
         self.open(rows=3, cols=20)
-        time.sleep(1)
-        self.send("j\rjj\x1b")
+
+        def drawn():
+            self.read()
+            return self.seen
+        self.wait(drawn, "the first screen")     # keys sent before it would be lost
+        self.send("j\rjjq")                       # q, not esc: esc could join the next key
         self.size(1, 5)
         time.sleep(0.5)
         self.quit()
