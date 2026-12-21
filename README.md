@@ -6,7 +6,7 @@ daily use by its author. Published as `pm-tasks`.
 
 - `references/spec.md` — the format (start here)
 - `SKILL.md` — Agent Skills entry point (how an agent uses it)
-- `scripts/tasks` — the client: check, list, close, drop, reopen, add, edit, lint;
+- `scripts/tasks` — the client: check, list, close, drop, reopen, add, import, edit, lint;
   `tasks ui` is a full-screen terminal board
   (`scripts/todo-check` = `tasks check`, old name)
 - `assets/TASKS.template.md` — empty file to start a project
@@ -24,6 +24,14 @@ tasks add "Push to GitLab" --verify "repo: git branch -r | grep -q gitlab/main"
 tasks add "Mirror with GitHub" --verify "repo: git branch -r | grep -q github/main"
 tasks ui            # x runs the selected task's check, then closes it; q quits
 tasks list --all    # open and done tasks
+```
+
+Turn a public GitLab or GitHub issue into a task, with its title and link:
+
+```bash
+tasks import https://gitlab.com/mt4321138/tasks/-/work_items/1
+tasks import https://github.com/silviuilie/pm-tasks/issues/1
+tasks import 1      # in a repository with one GitLab or GitHub remote
 ```
 
 ## Install as a Claude Code plugin

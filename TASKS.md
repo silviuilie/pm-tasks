@@ -20,17 +20,23 @@
   - added: 2026-12-19 by claude
   - started: 2026-12-19 by claude
 
+- [ ] **T-016 create a task from a gitlab work item**
+  - link: https://gitlab.com/mt4321138/tasks/-/work_items/1
+  - added: 2026-12-21 by user
+
 ## Waiting On
 
 ## Someday
 
-- [ ] **T-013 Import one issue as a task: tasks import LINK** - client
+## Done
+
+- [x] ~~**T-013 Import one issue as a task: tasks import LINK**~~ (2026-12-21) - client
   - verify: repo: scripts/tasks import --help | grep -q '^usage: tasks import'
   - verify: manual: the user imported a real GitLab issue
   - notes: Agreed with the user 2026-12-19: tasks is a simple, local task manager, not a GitLab/GitHub client. Import reads one issue once and adds a normal task: its title and the link, nothing else. After that the two are independent. Refuse a link that was already imported. Never copy a verify command or the issue's text: on a public project anyone can write an issue, and tasks check runs commands. GitLab first. Left out on purpose: sync, creating branches, changing or closing the issue, Jira, Linear. After publishing, when other people start opening issues.
   - added: 2026-12-19 by claude
-
-## Done
+  - started: 2026-12-21 by claude
+  - confirmed: manual by user 2026-12-21
 
 - [x] ~~**T-015 Choose a license for our own code**~~ (2026-12-19) - publishing
   - verify: repo: test -f LICENSE

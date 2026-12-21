@@ -44,7 +44,7 @@ for checks on other machines, and closing rules.
 - IDs: `T-` plus digits, unique in the file, never reused. `todo-check --next-id`
   prints the next one.
 - Fields are sub-bullets `  - key: value`. Known keys: `verify`, `blocked-by`,
-  `area`, `notes`, `due`, `since`, `for`, `closes-with`, and the history
+  `area`, `notes`, `due`, `since`, `for`, `link`, `closes-with`, and the history
   lines the client writes: `added`, `started`, `confirmed`, `forced`, `dropped`, `reopened`. A sub-bullet without a
   key (upstream style) counts as a note.
 - `blocked-by: T-NNN[, T-NNN][ - reason]`: tasks that must be done first. Use
@@ -52,6 +52,7 @@ for checks on other machines, and closing rules.
   are blockers; IDs mentioned in the reason are just text. A blocker stops
   blocking when it's `done`; a dropped one still blocks, until a person removes
   the line.
+- `link: URL`: the issue a task was imported from (`tasks import`).
 - Done: `- [x] ~~**T-NNN Title**~~ (YYYY-MM-DD)`, moved to `## Done`.
 - Dropped: stays unchecked, `~~**T-NNN Title**~~ (dropped YYYY-MM-DD)`, in
   `## Done`. Its checks aren't run.
@@ -132,6 +133,7 @@ tasks drop ID --why TEXT
 tasks reopen ID [--why TEXT] [--waiting]
 tasks start ID [--by WHO] [--force]
 tasks add TITLE [--verify "where: cmd"]... [--area A] [--context C] [--blocked-by "IDS[ - reason]"]... [--notes N] [--waiting|--someday] [--by WHO]
+tasks import LINK|NUMBER [--by WHO]
 tasks edit ID
 tasks lint | tasks next-id          (todo-check = tasks check, old name)
 ```
@@ -189,6 +191,15 @@ then leaves ADDED empty.
 they would pass and fail together, so it's probably a duplicate, or a done task
 to reopen. The task is added anyway, since different tasks can share a general
 check. Whether two tasks mean the same is for whoever adds one to judge.
+
+`import` reads one public GitLab or GitHub issue, once, and adds a task with its title and
+a `link:` line. A number (`7`) means the project of the repository's GitLab
+or GitHub remote; with none or several, give the link. An issue whose link is already in
+the file is refused, also when that task is done. The issue's text is never
+copied, because on a public project anyone can write one; the title is reduced
+to plain text, and is data like the rest of the file. No token is sent, so
+private issues can't be read. Afterwards the two are independent: closing the
+task doesn't close the issue. Add a check with `tasks edit`.
 
 Check verdicts and exit codes:
 

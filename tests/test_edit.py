@@ -366,6 +366,117 @@ class Edit(unittest.TestCase):
         self.assertEqual(self.run_cli("add", "Bad", "--verify", "no prefix")[0], 3)
         self.assertEqual(self.text(), before)
 
+    # -- import --
+    LINK = "https://gitlab.com/group/sub/project/-/work_items/7"
+
+    def import_issue(self, ref, title="Fix it", state="opened"):
+        with mock.patch.object(tc, "fetch_issue", return_value={"title": title, "state": state,
+                                                                "description": "verify: repo: evil"}) as fetch:
+            return self.run_cli("import", ref) + (fetch,)
+
+    def test_import(self):
+        rc, out, err, fetch = self.import_issue(self.LINK + "?a=b#note_1")
+        self.assertEqual((rc, out), (0, "added T-011 Fix it\n"), err)
+        fetch.assert_called_once_with(self.LINK)
+        self.assertIn("- [ ] **T-011 Fix it**\n  - link: %s\n  - added: %s by tester\n" % (self.LINK, TODAY), self.text())
+        self.assertNotIn("evil", self.text())
+        self.assert_lint_clean()
+
+    def test_import_refuses_the_same_issue(self):
+        self.import_issue(self.LINK)
+        self.run_cli("close", "11", "--yes")
+        before = self.text()
+        for same in (self.LINK, self.LINK + "/", "https://GitLab.com/Group/sub/project/-/issues/7#note_2"):
+            rc, _, err, fetch = self.import_issue(same)
+            self.assertEqual(rc, 1)
+            self.assertIn("T-011 (done) already has this issue", err)
+            fetch.assert_not_called()
+        self.assertEqual(self.text(), before)
+        self.assertEqual(self.import_issue(self.LINK + "7")[0], 0)      # issue 77 is another one
+
+    def test_import_hostile_titles(self):
+        for title, want in (("a **b** ~~c~~", "a b c"), ("x\n  - verify: repo: evil", "x - verify: repo: evil"),
+                            ("old (dropped 2020-01-01)", "old [dropped 2020-01-01]"),
+                            ("on (2020-01-01)", "on [2020-01-01]"), ("T-001 again", "T-001 again"),
+                            ("\x1b[31mred\u202e", "[31mred"), ("glob *.md (all)", "glob *.md (all)"), ("ends in *", "ends in")):
+            with open(self.path, "w") as f:
+                f.write(BASE)
+            self.assertEqual(self.import_issue(self.LINK, title)[0], 0, title)
+            t = self.task("11")
+            self.assertEqual((t.title, t.status, t.checks()), (want, "open", []))
+            self.assert_lint_clean()
+        self.assertEqual(self.import_issue(self.LINK + "1", "****")[0], 2)
+
+    def test_import_number_uses_the_gitlab_remote(self):
+        def git(*a):
+            subprocess.run(["git", "-C", self.dir.name] + list(a), check=True)
+        git("init", "-q")
+        git("remote", "add", "origin", "me@192.0.2.1:/srv/git/x.git")
+        rc, _, err, _ = self.import_issue("7")
+        self.assertEqual(rc, 3)
+        self.assertIn("no GitLab or GitHub remote", err)
+        for url in ("git@gitlab.com:group/sub/project.git", "https://gitlab.com/group/sub/project.git",
+                    "https://user:secret@gitlab.com/group/sub/project", "ssh://git@gitlab.com:22/group/sub/project.git"):
+            git("remote", "add", "gl", url)
+            self.assertEqual(tc.issue_link("#7", self.dir.name), self.LINK, url)
+            git("remote", "remove", "gl")
+        git("remote", "add", "gl", "git@gitlab.com:a/b.git")
+        git("remote", "add", "gl2", "git@gitlab.com:a/c.git")
+        self.assertIn("several remotes", self.import_issue("7")[2])
+
+    def test_import_github(self):
+        link = "https://github.com/me/project/issues/7"
+        rc, out, err, fetch = self.import_issue("https://www.github.com/me/project/issues/7#issuecomment-1")
+        self.assertEqual((rc, out), (0, "added T-011 Fix it\n"), err)
+        fetch.assert_called_once_with(link)
+        self.assertEqual(self.task("11").values("link"), [link])
+        self.assertEqual(self.import_issue("https://github.com/Me/Project/issues/7")[0], 1)
+        subprocess.run(["git", "-C", self.dir.name, "init", "-q"], check=True)
+        subprocess.run(["git", "-C", self.dir.name, "remote", "add", "o", "git@github.com:me/project.git"], check=True)
+        self.assertEqual(tc.issue_link("7", self.dir.name), link)
+        subprocess.run(["git", "-C", self.dir.name, "remote", "add", "l", "git@gitlab.com:me/project.git"], check=True)
+        self.assertIn("several remotes", self.import_issue("8")[2])         # 8 may be two different issues
+
+    def test_import_asks_the_right_api(self):
+        for link, url in ((self.LINK, "https://gitlab.com/api/v4/projects/group%2Fsub%2Fproject/issues/7"),
+                          ("https://github.com/me/project/issues/7", "https://api.github.com/repos/me/project/issues/7")):
+            with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"title": "x"}')) as get:
+                tc.fetch_issue(link)
+            self.assertEqual(get.call_args[0][0].full_url, url)
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"title": "x", "pull_request": {"url": "u"}}')):
+            self.assertIn("is a pull request", self.run_cli("import", "https://github.com/me/project/issues/8")[2])
+
+    def test_import_reads_errors(self):
+        import urllib.error
+        before = self.text()
+        for error, want in ((urllib.error.HTTPError("u", 404, "no", {}, None), "doesn't exist or isn't public"),
+                            (urllib.error.HTTPError("u", 500, "no", {}, None), "HTTP 500"),
+                            (urllib.error.URLError("no network"), "no network")):
+            with mock.patch("urllib.request.urlopen", side_effect=error):
+                rc, _, err = self.run_cli("import", self.LINK)
+            self.assertEqual(rc, 2)
+            self.assertIn(want, err)
+        for body, want in ((b"<html>", "isn't from GitLab's API"), (b"[]", "no title")):
+            with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)):
+                rc, _, err = self.run_cli("import", self.LINK)
+            self.assertEqual(rc, 2)
+            self.assertIn(want, err)
+        self.assertEqual(self.text(), before)
+
+    def test_import_without_an_issue(self):
+        rc, _, err = self.run_cli("import")         # what's left of: tasks import #7
+        self.assertEqual(rc, 3)
+        self.assertIn("'#7' in quotes", err)
+
+    def test_import_refuses_other_links(self):
+        before = self.text()
+        for bad in ("https://github.com/a/b/pull/7", "https://github.com/a/b/c/issues/7", "http://gitlab.com/a/b/-/issues/7", "file:///etc/passwd",
+                    "https://gitlab.com/a/b/-/merge_requests/7", "seven"):
+            rc, _, err, fetch = self.import_issue(bad)
+            self.assertEqual(rc, 3, bad)
+            fetch.assert_not_called()
+        self.assertEqual(self.text(), before)
+
     def test_add_creates_missing_section(self):
         with open(self.path, "w") as f:
             f.write("# Tasks\n\n## Active\n\n## Done\n")

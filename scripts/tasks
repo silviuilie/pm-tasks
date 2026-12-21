@@ -13,6 +13,7 @@ references/spec.md). Standard library only.
   tasks start ID [--by WHO] [--force]                              mark in-progress (claim it)
   tasks add TITLE [--verify "where: cmd"]... [--area A] [--context C]
                   [--blocked-by "IDS[ - reason]"]... [--notes N] [--waiting|--someday] [--by WHO]
+  tasks import LINK|NUMBER [--by WHO]                              a GitLab or GitHub issue as a new task
   tasks edit ID                                                    its lines in $EDITOR, linted before saving
   tasks lint | tasks next-id
 
@@ -46,7 +47,7 @@ import unicodedata
 
 TASK_SECTIONS = {"active", "waiting on", "someday", "done"}
 SECTION_TITLES = {"active": "Active", "waiting on": "Waiting On", "someday": "Someday", "done": "Done"}
-KNOWN_FIELDS = {"verify", "blocked-by", "area", "notes", "due", "since", "for", "closes-with",
+KNOWN_FIELDS = {"verify", "blocked-by", "area", "notes", "due", "since", "for", "link", "closes-with",
                 "added", "confirmed", "forced", "dropped", "reopened", "started"}
 HISTORY_KEYS = ("started", "reopened")   # the latest of these decides in-progress
 HISTORY = {"added", "started", "confirmed", "forced", "dropped", "reopened"}   # written by the client only
@@ -868,6 +869,8 @@ def cmd_add(args):
         refs = ", ".join("T-%03d" % normalize_id(x) for x in ids.split(",") if x.strip())
         block.append(field_line("blocked-by", " - ".join([refs] + reason)))
     block += [field_line("verify", v.strip()) for v in args.verify]
+    if args.link:
+        block.append(field_line("link", args.link))
     if args.notes:
         block.append(field_line("notes", args.notes))
     block.append(field_line("added", "%s by %s" % (today(), who(args.by))))
@@ -883,6 +886,140 @@ def cmd_add(args):
             "did you mean to reopen it?" if t.status in ("done", "dropped") else "is this a duplicate?"),
             file=sys.stderr)
     return 0
+
+
+# ---- import --------------------------------------------------------------------
+
+ISSUE_RES = (      # host, project, the word before the number, number
+    re.compile(r"https://(?:www\.)?(github\.com)/([\w.-]+/[\w.-]+)/(issues)/(\d+)/?(?:[?#]\S*)?", re.I),
+    re.compile(r"https://([a-z0-9.-]+(?::\d+)?)/([\w.-]+(?:/[\w.-]+)+)/-/(issues|work_items)/(\d+)/?(?:[?#]\S*)?", re.I))
+REMOTE_RE = re.compile(r"(?:(?:https?|ssh)://)?(?:[^@/\s]+@)?([a-z0-9.-]+)(?::\d+(?=/))?[:/]/?(\S+?)(?:\.git)?/?", re.I)
+
+
+def split_issue(link):
+    """(host, project, 'issues' or 'work_items', number) of an issue's link, or None."""
+    for pattern in ISSUE_RES:
+        m = pattern.fullmatch(link.strip())
+        if m:
+            return m.group(1).lower(), m.group(2), m.group(3).lower(), int(m.group(4))
+    return None
+
+
+def issue_key(link):
+    """What makes two links the same issue (issues/7, work_items/7#note_1, ...), or None."""
+    parts = split_issue(link)
+    return (parts[0], parts[1].lower(), parts[3]) if parts else None
+
+
+def join_issue(host, project, word, number):
+    return "https://%s/%s/%s%s/%d" % (host, project, "" if host == "github.com" else "-/", word, number)
+
+
+def remote_projects(cwd):
+    """(host, path) of each GitLab or GitHub remote of the git repository in cwd."""
+    try:
+        p = subprocess.run(["git", "config", "--get-regexp", r"^remote\..*\.url$"], cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return []
+    found = []
+    for line in p.stdout.splitlines():
+        m = REMOTE_RE.fullmatch(line.split(None, 1)[-1].strip())
+        if not m:
+            continue
+        project = (m.group(1).lower(), m.group(2))
+        if ("gitlab" in project[0] or project[0] == "github.com") and project not in found:
+            found.append(project)
+    return found
+
+
+def issue_link(ref, cwd):
+    """An issue's link, without ?query and #note, from a link or a number (7 or #7)."""
+    ref = ref.strip()
+    parts = split_issue(ref)
+    if parts:
+        return join_issue(*parts)
+    if not re.fullmatch(r"#?\d+", ref):
+        raise ValueError("not a GitLab or GitHub issue: %r (use its link, or its number)" % ref)
+    projects = remote_projects(cwd)
+    if len(projects) != 1:
+        raise ValueError("can't tell which project issue %s is in: %s; use the issue's link" % (
+            ref, "several remotes (%s)" % ", ".join("/".join(p) for p in projects) if projects
+            else "no GitLab or GitHub remote here"))
+    host, project = projects[0]
+    return join_issue(host, project, "issues" if host == "github.com" else "work_items", int(ref.lstrip("#")))
+
+
+def https_context():
+    """Checks certificates as usual. Python from python.org on a Mac has no list of
+    trusted ones until a script is run by hand; then the system's list is used."""
+    import ssl
+    context = ssl.create_default_context()
+    if not context.cert_store_stats()["x509_ca"] and not ssl.get_default_verify_paths().capath \
+            and os.path.isfile("/etc/ssl/cert.pem"):
+        context.load_verify_locations("/etc/ssl/cert.pem")
+    return context
+
+
+def fetch_issue(link):
+    """The issue as GitLab's or GitHub's API returns it. Sends no token, so only public issues can be read."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    host, project, _, number = split_issue(link)
+    if host == "github.com":
+        url = "https://api.github.com/repos/%s/issues/%d" % (project, number)
+    else:
+        url = "https://%s/api/v4/projects/%s/issues/%d" % (host, urllib.parse.quote(project, safe=""), number)
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "pm-tasks"})
+        with urllib.request.urlopen(request, timeout=20, context=https_context()) as r:
+            issue = json.loads(r.read(5000000).decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 429 or (e.code == 403 and host == "github.com"):
+            raise RuntimeError("can't read %s: %s refused, probably too many requests; try again later" % (link, host))
+        if e.code in (401, 403, 404, 410):
+            raise RuntimeError("can't read %s: it doesn't exist or isn't public" % link)
+        raise RuntimeError("can't read %s: HTTP %d" % (link, e.code))
+    except OSError as e:
+        raise RuntimeError("can't read %s: %s" % (link, getattr(e, "reason", e)))
+    except ValueError:
+        raise RuntimeError("can't read %s: the answer isn't from %s's API" % (link, "GitHub" if host == "github.com" else "GitLab"))
+    if not isinstance(issue, dict) or not isinstance(issue.get("title"), str):
+        raise RuntimeError("can't read %s: the answer has no title" % link)
+    if issue.get("pull_request"):           # GitHub numbers and serves them as issues
+        raise RuntimeError("%s is a pull request, not an issue" % link)
+    return issue
+
+
+def safe_title(s):
+    """A title anyone may have written, as plain text on one line that can't change
+    how the task is read: no hidden characters, bold or strike marks, or '(date)' / '(dropped'."""
+    s = "".join(" " if c.isspace() else c for c in s if c.isspace() or unicodedata.category(c)[0] != "C")
+    s = " ".join(re.sub(r"\*{2,}|~{2,}", "", s).split()).strip("*~ ")
+    if "(dropped" in s or DATE_RE.search(s):
+        s = s.replace("(", "[").replace(")", "]")
+    return s
+
+
+def cmd_import(args):
+    if not args.issue:
+        raise ValueError("which issue? Give its link or number: tasks import 7 "
+                         "(or '#7' in quotes: the shell drops an unquoted #7)")
+    path, text = load(args)
+    link = issue_link(args.issue, os.path.dirname(os.path.abspath(path)))
+    for t in parse(text)[0]:
+        if issue_key(link) in [issue_key(v) for v in t.values("link")]:
+            print("refused: %s (%s) already has this issue: %s" % (t.id or t.title, t.status, t.title), file=sys.stderr)
+            return 1
+    issue = fetch_issue(link)
+    title = safe_title(issue["title"])
+    if not title:
+        raise RuntimeError("%s has no usable title" % link)
+    if issue.get("state") == "closed":
+        print("note: the issue is closed", file=sys.stderr)
+    return cmd_add(argparse.Namespace(file=path, title=title, link=link, verify=[], area=None, context=None,
+                                      blocked_by=[], notes=None, waiting=False, someday=False, by=args.by))
 
 
 def editor():
@@ -1603,7 +1740,7 @@ def cmd_ui(args):
 
 # ---- main ----------------------------------------------------------------------
 
-COMMANDS = {"check", "list", "show", "close", "drop", "reopen", "start", "add", "lint", "next-id", "ui", "edit"}
+COMMANDS = {"check", "list", "show", "close", "drop", "reopen", "start", "add", "import", "lint", "next-id", "ui", "edit"}
 
 
 def build_parser():
@@ -1682,6 +1819,16 @@ def build_parser():
     g = a.add_mutually_exclusive_group()
     g.add_argument("--waiting", action="store_true")
     g.add_argument("--someday", action="store_true")
+    a.set_defaults(link=None)
+
+    im = sub.add_parser("import", parents=[common], help="add a GitLab or GitHub issue as a task",
+                        usage="tasks import [-h] [-f FILE] [--by WHO] LINK|NUMBER",
+                        description="Reads one public GitLab or GitHub issue, once, and adds a task with its title and link. "
+                                    "The issue's text isn't copied, nothing is kept in sync, and an issue that is "
+                                    "already in TASKS.md is refused.")
+    im.add_argument("issue", nargs="?", metavar="LINK|NUMBER",     # cmd_import explains a missing one
+                    help="the issue's link, or its number in the project of this repository's GitLab or GitHub remote")
+    im.add_argument("--by", help="who adds it (default: $TASKS_BY, 'user' on a terminal, else 'agent')")
     return ap
 
 
@@ -1700,7 +1847,7 @@ def main(argv=None):
         elif args.next_id:
             args.cmd = "next-id"
     handler = {"check": cmd_check, "lint": cmd_lint, "list": cmd_list, "show": cmd_show, "next-id": cmd_next_id,
-               "close": cmd_close, "drop": cmd_drop, "reopen": cmd_reopen, "start": cmd_start, "add": cmd_add, "ui": cmd_ui, "edit": cmd_edit}[args.cmd]
+               "close": cmd_close, "drop": cmd_drop, "reopen": cmd_reopen, "start": cmd_start, "add": cmd_add, "import": cmd_import, "ui": cmd_ui, "edit": cmd_edit}[args.cmd]
     try:
         return handler(args)
     except ValueError as e:
