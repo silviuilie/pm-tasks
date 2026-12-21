@@ -25,7 +25,7 @@ GOOD = textwrap.dedent("""\
     ## Active
     - [ ] **T-001 Open and still failing** - infra
       - verify: repo: false
-    - [ ] **T-002 Open but already passing** - reader
+    - [ ] **T-002 Open but already passing** - web
       - verify: repo: true
       - verify: remote: test -d /
     - [ ] **T-003 Manual only** - infra

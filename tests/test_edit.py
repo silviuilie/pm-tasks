@@ -35,7 +35,7 @@ BASE = textwrap.dedent("""\
       - notes: some note
         continued
 
-    - [ ] **T-002 Failing check** - reader
+    - [ ] **T-002 Failing check** - web
       - verify: repo: false
 
     - [ ] **T-009 Manual one** - infra, for me
@@ -201,13 +201,13 @@ class Edit(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         t = self.task("2")
         self.assertEqual((t.status, t.section), ("dropped", "done"))
-        self.assertIn("- [ ] ~~**T-002 Failing check**~~ (dropped %s) - reader" % TODAY, self.text())
+        self.assertIn("- [ ] ~~**T-002 Failing check**~~ (dropped %s) - web" % TODAY, self.text())
         self.assert_lint_clean()
         rc, out, err = self.run_cli("reopen", "2", "--why", "needed after all")
         self.assertEqual(rc, 0, err)
         t = self.task("2")
         self.assertEqual((t.status, t.section), ("open", "active"))
-        self.assertIn("- [ ] **T-002 Failing check** - reader", self.text())
+        self.assertIn("- [ ] **T-002 Failing check** - web", self.text())
         self.assertIn("was dropped %s: needed after all" % TODAY, t.values("reopened")[0])
         self.assertEqual(t.values("dropped"), ["not needed (tester %s)" % TODAY])   # history kept
         self.assert_lint_clean()

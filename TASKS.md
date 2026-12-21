@@ -7,7 +7,7 @@
 - [ ] **T-007 publish**
   - blocked-by: T-014 - the repo contains real server details
   - blocked-by: T-015 - without a license nobody may reuse it
-  - verify: manual: usage on the reader project will decide if anything else is needed before publish - before 25-dec-2026; when publish the gitlab should be the target with gitlab sync with github
+  - verify: manual: usage on a real project will decide if anything else is needed before publish - before 25-dec-2026; when publish the gitlab should be the target with gitlab sync with github
   - added: 2026-12-19 by user
 
 - [ ] **T-009 find other AI friendly tasks projects**
