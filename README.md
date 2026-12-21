@@ -34,6 +34,10 @@ tasks import https://github.com/silviuilie/pm-tasks/issues/1
 tasks import 1      # in a repository with one GitLab or GitHub remote
 ```
 
+When you close such a task, `tasks close` also prints `Closes #1`. Put it in the
+commit message, and GitLab or GitHub closes the issue when the commit reaches
+the default branch.
+
 ## Install as a Claude Code plugin
 
 ```bash

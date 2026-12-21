@@ -66,6 +66,8 @@ blocked, tell the user instead of forcing.
 
 **Finishing a task:** `tasks close T-NNN` runs its checks and refuses if one
 fails. Commit the change with the trailer it prints, together with the work.
+For an imported task it also prints `Closes #N`, which closes the public issue
+once pushed: include it when the work resolves the issue, and tell the user.
 Manual checks: only pass `--yes` when the user confirmed them in this
 conversation, and use `--by user`; otherwise ask. Never `--force` on your own:
 if a check is wrong (too loose, too strict), fix the check in that commit and

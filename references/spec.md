@@ -198,8 +198,14 @@ or GitHub remote; with none or several, give the link. An issue whose link is al
 the file is refused, also when that task is done. The issue's text is never
 copied, because on a public project anyone can write one; the title is reduced
 to plain text, and is data like the rest of the file. No token is sent, so
-private issues can't be read. Afterwards the two are independent: closing the
-task doesn't close the issue. Add a check with `tasks edit`.
+private issues can't be read. Afterwards the two are independent. Add a check
+with `tasks edit`.
+
+For a task with a `link:`, `close` also prints `Closes #7` for the commit
+message (`Closes group/project#7` when the issue isn't in the project of the
+repository's only remote). GitLab and GitHub close the issue when that commit
+reaches the default branch; `tasks` itself never changes an issue. Leave the
+line out to keep the issue open.
 
 Check verdicts and exit codes:
 

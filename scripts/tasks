@@ -747,6 +747,8 @@ def cmd_close(args):
     save(path, text, lines)
     print("closed %s %s" % (t.id, t.title))
     print("commit trailer: Closes: %s" % t.id)
+    for ref in issue_refs(t, os.path.dirname(os.path.abspath(path))):
+        print("to close its issue too, add: Closes %s" % ref)
     return 0
 
 
@@ -931,6 +933,17 @@ def remote_projects(cwd):
         if ("gitlab" in project[0] or project[0] == "github.com") and project not in found:
             found.append(project)
     return found
+
+
+def issue_refs(task, cwd):
+    """The issues in a task's link: lines, as a commit message names them: #7, or
+    group/project#7 unless that is the project of the repository's only remote."""
+    projects = [(host, path.lower()) for host, path in remote_projects(cwd)]
+    refs = []
+    for parts in filter(None, map(split_issue, task.values("link"))):
+        host, project, _, number = parts
+        refs.append("%s#%d" % ("" if projects == [(host, project.lower())] else project, number))
+    return refs
 
 
 def issue_link(ref, cwd):

@@ -437,6 +437,23 @@ class Edit(unittest.TestCase):
         subprocess.run(["git", "-C", self.dir.name, "remote", "add", "l", "git@gitlab.com:me/project.git"], check=True)
         self.assertIn("several remotes", self.import_issue("8")[2])         # 8 may be two different issues
 
+    def test_close_names_the_issue(self):
+        def git(*a):
+            subprocess.run(["git", "-C", self.dir.name] + list(a), check=True)
+        def close():
+            rc, out, err = self.run_cli("close", "11", "--yes")
+            self.assertEqual(rc, 0, err)
+            self.run_cli("reopen", "11")
+            return out.split("commit trailer: Closes: T-011\n")[1]
+        self.import_issue(self.LINK)
+        self.assertEqual(close(), "to close its issue too, add: Closes group/sub/project#7\n")    # no remote
+        git("init", "-q")
+        git("remote", "add", "o", "git@gitlab.com:Group/sub/project.git")
+        self.assertEqual(close(), "to close its issue too, add: Closes #7\n")
+        git("remote", "add", "mirror", "git@github.com:me/project.git")        # its #7 is another issue
+        self.assertEqual(close(), "to close its issue too, add: Closes group/sub/project#7\n")
+        self.assertNotIn("issue", self.run_cli("close", "9", "--yes")[1])       # not imported
+
     def test_import_asks_the_right_api(self):
         for link, url in ((self.LINK, "https://gitlab.com/api/v4/projects/group%2Fsub%2Fproject/issues/7"),
                           ("https://github.com/me/project/issues/7", "https://api.github.com/repos/me/project/issues/7")):
