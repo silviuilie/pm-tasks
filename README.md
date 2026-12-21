@@ -26,17 +26,23 @@ tasks ui            # x runs the selected task's check, then closes it; q quits
 tasks list --all    # open and done tasks
 ```
 
-Turn a public GitLab or GitHub issue into a task, with its title and link:
+### From a GitLab or GitHub issue to a task, and back
 
 ```bash
-tasks import https://gitlab.com/mt4321138/tasks/-/work_items/1
-tasks import https://github.com/silviuilie/pm-tasks/issues/1
-tasks import 1      # in a repository with one GitLab or GitHub remote
+tasks import 7      # issue 7 of this repository's GitLab or GitHub project
+tasks edit 12       # optional: add a check to the new task, here T-012
+tasks close 12      # when the work is done; prints the lines for the commit message
+git commit -am "Fix the login page" -m "Closes: T-012" -m "Closes #7"
+git push            # the site closes issue 7 once this is on the default branch
 ```
 
-When you close such a task, `tasks close` also prints `Closes #1`. Put it in the
-commit message, and GitLab or GitHub closes the issue when the commit reaches
-the default branch.
+- Any public issue also works by its link:
+  `tasks import https://gitlab.com/GROUP/PROJECT/-/work_items/7` or
+  `tasks import https://github.com/OWNER/PROJECT/issues/7`. Use the link when the
+  repository has several GitLab or GitHub remotes, or none.
+- Write `7` or `'#7'`: the shell drops an unquoted `#7`.
+- Only the title and the link are copied, once. Nothing is kept in sync, and
+  `tasks` itself never changes an issue: leave out `Closes #7` to keep it open.
 
 ## Install as a Claude Code plugin
 

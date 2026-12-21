@@ -20,7 +20,8 @@ references/spec.md). Standard library only.
 IDs: 9, 009 or T-009. FILE: -f/--file, default the nearest TASKS.md up to the
 git root. Edits touch only the task's own lines, re-lint the result before
 saving (nothing is written if it would add lint problems), and never commit;
-close/drop print the commit trailer to use.
+close/drop print the commit trailer to use, and close the line that closes an
+imported task's issue.
 
 check exit codes: 0 consistent, 1 status mismatches, 2 errors (parse, unsafe
 check, unreachable runner), 3 usage. Other commands: 0 ok, 1 refused,
@@ -564,6 +565,16 @@ columns (nothing is run; `tasks check` runs the checks):
 
 --ready shows what can be started now: STATUS open, nothing blocking it.
 """
+
+
+IMPORT_HELP = """\
+examples:
+  tasks import 7      issue 7 of this repository's GitLab or GitHub project
+  tasks import '#7'   the same; the shell drops an unquoted #7
+  tasks import https://gitlab.com/GROUP/PROJECT/-/work_items/7
+  tasks import https://github.com/OWNER/PROJECT/issues/7
+
+With several GitLab or GitHub remotes, or none, use the link."""
 
 
 def cmd_check(args):
@@ -1796,7 +1807,11 @@ def build_parser():
                                     "pass lint. Id, status and history lines can't be changed here.")
     ed.add_argument("id")
 
-    cl = sub.add_parser("close", parents=[common], help="close a task (runs its checks first)")
+    cl = sub.add_parser("close", parents=[common], help="close a task (runs its checks first)",
+                        description="Runs the task's checks, moves it to Done if they pass, and prints the line for "
+                                    "the commit message. For a task made with tasks import, it also prints "
+                                    "'Closes #7': with that line in the commit message, GitLab or GitHub closes the "
+                                    "issue when the commit reaches the default branch.")
     cl.add_argument("id")
     cl.add_argument("--yes", action="store_true", help="confirm manual checks / a missing verify")
     cl.add_argument("--force", action="store_true", help="close even though checks fail (needs --why)")
@@ -1836,9 +1851,10 @@ def build_parser():
 
     im = sub.add_parser("import", parents=[common], help="add a GitLab or GitHub issue as a task",
                         usage="tasks import [-h] [-f FILE] [--by WHO] LINK|NUMBER",
-                        description="Reads one public GitLab or GitHub issue, once, and adds a task with its title and link. "
-                                    "The issue's text isn't copied, nothing is kept in sync, and an issue that is "
-                                    "already in TASKS.md is refused.")
+                        description="Reads one public GitLab or GitHub issue, once, and adds a task with its title\n"
+                                    "and link. The issue's text isn't copied, nothing is kept in sync, and an issue\n"
+                                    "that is already in TASKS.md is refused.",
+                        epilog=IMPORT_HELP, formatter_class=raw)
     im.add_argument("issue", nargs="?", metavar="LINK|NUMBER",     # cmd_import explains a missing one
                     help="the issue's link, or its number in the project of this repository's GitLab or GitHub remote")
     im.add_argument("--by", help="who adds it (default: $TASKS_BY, 'user' on a terminal, else 'agent')")
