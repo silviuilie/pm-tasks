@@ -20,15 +20,16 @@
   - added: 2026-12-19 by claude
   - started: 2026-12-19 by claude
 
-- [ ] **T-016 create a task from a gitlab work item**
-  - link: https://gitlab.com/mt4321138/tasks/-/work_items/1
-  - added: 2026-12-21 by user
-
 ## Waiting On
 
 ## Someday
 
 ## Done
+
+- [x] ~~**T-016 create a task from a gitlab work item**~~ (2026-12-21)
+  - link: https://gitlab.com/mt4321138/tasks/-/work_items/1
+  - added: 2026-12-21 by user
+  - confirmed: no verify; closed by user 2026-12-21
 
 - [x] ~~**T-013 Import one issue as a task: tasks import LINK**~~ (2026-12-21) - client
   - verify: repo: scripts/tasks import --help | grep -q '^usage: tasks import'
